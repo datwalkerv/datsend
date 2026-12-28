@@ -194,7 +194,7 @@ priv fn on_event(mut s: App, event: u32, ok: bool, v: u32) needs { Js } {
             let loc = Js.get(WINDOW, "location")
             return Js.set(loc, "href", Js.get(loc, "pathname"))
         }
-        T_LEAVE => return hang_up(s)
+        T_LEAVE => return hang_up(mut s)
         T_COPIED => return set_text("copy", if ok { "Copied" } else { "Copy failed, select the link" })
         _ => ()
     }
@@ -289,7 +289,16 @@ priv fn start(mut s: App) needs { Js } {
     show("join")
 }
 
-priv fn hang_up(s: App) needs { Js } {
+/// Frees the link on the server, so only links still waiting count towards the limit.
+/// A beacon, because it still goes out while the page is closing.
+priv fn close_room(mut s: App) needs { Js } {
+    if !s.sender || s.token.is_empty() { return }
+    let _ = call1(Js.get(WINDOW, "navigator"), "sendBeacon", Js.text("${signal_url()}/close/${s.link.room}/${s.token}"))
+    s.token = ""
+}
+
+priv fn hang_up(mut s: App) needs { Js } {
+    close_room(mut s)
     if s.mail != 0 { let _ = call0(s.mail, "close") }
     for l in s.lanes { if l.peer != 0 { let _ = call0(l.peer, "close") } }
 }
@@ -308,7 +317,7 @@ priv fn fail_with(mut s: App, title: str, detail: str) needs { Js } {
         let _ = call0(s.sink.out, "abort")
         let _ = call1(s.sink.folder, "removeEntry", Js.text(s.sink.out_name))
     }
-    hang_up(s)
+    hang_up(mut s)
     finish(mut s, .Failed, title, detail)
 }
 
@@ -392,10 +401,10 @@ priv fn room_reply(mut s: App, ok: bool, response: u32) needs { Js } {
     let status = num_at(response, "status").to_u64()
     match status {
         200 | 201 => Js.wait(call0(response, "text"), T_ROOM_TEXT)
-        404 => fail_with(mut s, "This link has expired", "Ask the sender for a new one.")
+        404 => fail_with(mut s, "This link no longer works", "It was already used, it expired, or the sender closed their page. Ask them for a new one.")
         409 => fail_with(mut s, "This link was already used", "Each link works for one person. Ask the sender for a new one.")
         410 => fail_with(mut s, "The sender isn't there", "They need to keep their page open. Ask them for a new link.")
-        429 => fail_with(mut s, "Too many links right now", "Wait a while, then try again.")
+        429 => fail_with(mut s, "Too many links waiting", "Up to 50 links can wait at once on one internet connection. Close a page you don't need, or try again later.")
         _ => fail_with(mut s, "The connection server had a problem", "Try again in a minute.")
     }
 }
@@ -558,6 +567,7 @@ priv fn channel_open(mut s: App, i: u64) needs { Js } {
     Js.set(el("home"), "inert", TRUE)
     // Signaling is over.
     let _ = call0(s.mail, "close")
+    close_room(mut s)
     if !s.sender { return }
     for item in s.items { say(s, .File { size: item.size, name: item.name.clone() }) }
     say(s, .Listed)

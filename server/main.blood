@@ -1,4 +1,5 @@
-/// `POST /rooms` opens a room, `POST /join/{room}` joins it, and `/mail/{room}/{token}` is each
+/// `POST /rooms` opens a room, `POST /join/{room}` joins it, `POST /close/{room}/{token}` lets its
+/// sender close it, and `/mail/{room}/{token}` is each
 /// side's mailbox: `GET` streams letters in, `POST` sends one to the other side.
 namespace signal
 
@@ -7,6 +8,7 @@ priv const JOIN: u32 = 2
 priv const MAIL: u32 = 3
 priv const SEND: u32 = 4
 priv const HEALTH: u32 = 5
+priv const CLOSE: u32 = 6
 
 /// Below Fly's 60 s idle limit.
 priv const HEARTBEAT_MS: u64 = 25_000
@@ -14,6 +16,7 @@ priv const HEARTBEAT_MS: u64 = 25_000
 service Rooms {
     fn open_room(ip: str) -> http.Response
     fn join(id: str, sender_online: bool) -> http.Response
+    fn close(id: str, token: str) -> http.Response
     fn role(id: str, token: str) -> Role fails { Refused }
     fn post(id: str, from: Role, text: [u8]) -> u64 fails { Refused }
     fn letters_after(id: str, to: Role, after: u64) -> Vec<(u64, str)> fails { Refused }
@@ -63,6 +66,14 @@ layer Rooms.Live(move board: std.sync.Mutex<Board>): Rooms needs { std.sys.Clock
         }
     }
 
+    fn close(id: str, token: str) -> http.Response {
+        let now = now_ms()
+        try {
+            std.sync.Mutex.with<Board, Result<(), Refused>>(board, { mut b => try b.close(id, token, now) })?
+            http.Response.status(204)
+        } catch { r => refusal(r) }
+    }
+
     fn role(id: str, token: str) -> Role fails { Refused } {
         let now = now_ms()
         std.sync.Mutex.with<Board, Result<Role, Refused>>(board, { mut b => try b.role(id, token, now) })?
@@ -108,6 +119,7 @@ layer Exchange.Signal(origin: str): http.Exchange needs { Rooms, http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "/rooms", OPEN, http.BodyPlan.Discard)?
         b.add_with_plan(.Post, "/join/{room}", JOIN, http.BodyPlan.Discard)?
+        b.add_with_plan(.Post, "/close/{room}/{token}", CLOSE, http.BodyPlan.Discard)?
         b.add_stream(.Get, "/mail/{room}/{token}", MAIL)?
         b.add_with_plan(.Post, "/mail/{room}/{token}", SEND, http.BodyPlan.Buffer { max_bytes: .Some(MAX_LETTER_BYTES) })?
         b.add_with_plan(.Get, "/healthz", HEALTH, http.BodyPlan.Discard)?
@@ -121,6 +133,7 @@ layer Exchange.Signal(origin: str): http.Exchange needs { Rooms, http.SseHub } {
                 let id = req.param(0) ?? ""
                 http.Outcome.Reply(Rooms.join(id, http.SseHub.subscriber_count(topic(id, .Sender)) > 0))
             }
+            CLOSE => http.Outcome.Reply(Rooms.close(req.param(0) ?? "", req.param(1) ?? ""))
             MAIL => open_mail(meta, req)
             SEND => http.Outcome.Reply(send_letter(req))
             HEALTH => http.Outcome.Reply(http.Response.text(200, "ok"))

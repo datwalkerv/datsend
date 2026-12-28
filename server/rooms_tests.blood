@@ -56,3 +56,17 @@ test "rooms expire and are capped per address" {
     assert refused(try b.join("r0", "t", true, ROOM_TTL_MS), .NotFound)
     b.open_room("later", "s", "ip", ROOM_TTL_MS)?
 }
+
+test "a closed room is gone and stops counting" {
+    let b = board()
+    for i in 0..MAX_ROOMS_PER_IP { b.open_room("r$i", "s$i", "ip", 0)? }
+    b.join("r0", "t", true, 0)?
+    assert refused(try b.close("r0", "t", 1), .NotFound)
+    assert refused(try b.close("r0", "s1", 1), .NotFound)
+    assert refused(try b.close("nope", "s0", 1), .NotFound)
+    assert refused(try b.open_room("extra", "s", "ip", 1), .TooMany)
+    b.close("r0", "s0", 1)?
+    assert refused(try b.join("r0", "u", true, 1), .NotFound)
+    assert b.role("r1", "s1", 1)? == .Sender
+    b.open_room("extra", "s", "ip", 1)?
+}

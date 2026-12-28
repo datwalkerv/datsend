@@ -3,7 +3,8 @@ namespace signal
 
 pub const ROOM_TTL_MS: u64 = 3_600_000
 pub const MAX_ROOMS: u64 = 10_000
-pub const MAX_ROOMS_PER_IP: u64 = 20
+/// Links still waiting. The website tells people this number in `room_reply`.
+pub const MAX_ROOMS_PER_IP: u64 = 50
 /// Both directions together. One transfer needs three.
 pub const MAX_LETTERS: u64 = 8
 pub const MAX_LETTER_BYTES: u64 = 16_384
@@ -67,6 +68,12 @@ pub fn Board.join(mut b: Board, id: str, token: str, sender_online: bool, now_ms
     if !b.rooms.values_view()[i].receiver_token.is_empty() { fail .AlreadyJoined }
     if !sender_online { fail .SenderGone }
     b.rooms.with_value_mut(i) { mut r => r.receiver_token = token.clone() }
+}
+
+/// Only the sender may close a room. It stops counting towards the limits right away.
+pub fn Board.close(mut b: Board, id: str, token: str, now_ms: u64) fails { Refused } {
+    if !(b.role(id, token, now_ms)? is .Sender) { fail .NotFound }
+    let _ = b.rooms.remove(id)
 }
 
 /// Which side `token` belongs to.
