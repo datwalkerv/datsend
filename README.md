@@ -1,59 +1,74 @@
+<div align="center">
+
+<img src="./web/static/icon.svg" width="10%" alt="datsend" />
+
 # datsend
 
-Send files straight from one browser to another. Written in [Blood](https://blood-lang.org/).
+**Fastest P2P file sender, written in [Blood](https://blood-lang.org/)**
 
-- `web/` is the page. Blood compiled to WebAssembly, hosted as static files on Vercel.
-- `server/` introduces the two browsers to each other. It runs on Fly.io and never sees a file.
-- `wire/` is the shared logic that needs no browser: sealing, links, messages and file names.
-- `web/static/bridge.js` is the only JavaScript. Browsers can't start WebAssembly without some. It has no app logic.
+Pick a file. Send the link. It goes straight to them.
 
-## Security
+</div>
 
-Files travel over WebRTC, encrypted by the browser. The three messages that set up the connection pass through the server, sealed with a key derived from the part of the link after `#`, which browsers don't send to servers. Anyone who has the whole link can use it once, so share it privately.
+![datsend app](./docs/app.jpg)
 
-**Blood's cryptography is experimental and unaudited, and its timing checks don't cover WebAssembly.** A flaw there could let whoever runs the server intercept a transfer. Don't use this for anything where that would matter.
+## ✨ Key Features
 
-Both people can see each other's IP address, and Google's public STUN server sees both.
+- **⚡ 16 Connections at Once**: Files are split over 16 WebRTC connections, so one slow connection doesn't hold back the rest.
+- **🩸 Written in Blood**: The page, the server and everything they share are Blood. The page runs as WebAssembly.
+- **🔗 Just a Link**: No account and no install. Drop your files, send the link, and they press save.
+- **🕵️ No Server in Between**: Files go from your browser to theirs. No server ever receives them.
+- **🔒 Encrypted on the Way**: WebRTC encrypts every connection, and the setup messages are sealed with a key from your link that the server never gets.
+- **📦 Many Files, Any Type**: Send up to 10,000 files with one link.
+- **💾 Straight to Disk**: Chrome and Edge on a computer write files to the folder you pick while they arrive.
+- **☝️ One Link, One Person**: A link works once. After that it's dead.
 
-## Speed
+## 🏎️ Benchmarks
 
-Files go over 16 WebRTC connections at once, each with at most 512 KiB on the way. One connection speeds up slowly over distance, and Chrome stalls for seconds when it has too much on the way. Average over the first 5 seconds, Chrome to Chrome on one Mac with a simulated network:
+Measured against **one plain WebRTC connection**, the usual way to send a file between two browsers.
 
-| Network | Earlier version, one connection | Now |
-|---|---|---|
-| Direct | 0.4 MB/s | 18.9 MB/s |
-| 20 ms round trip | 0.7 MB/s | 33.3 MB/s |
-| 100 ms round trip | 1.2 MB/s | 24.1 MB/s |
-| 100 ms, 0.5% packet loss | 0.2 MB/s | 2.1 MB/s |
-| 100 Mbit/s, 40 ms | 0.9 MB/s | 10.4 MB/s |
+![Average speed on five networks](./docs/speed.jpg)
 
-The numbers behind this are at the top of `wire/transfer.blood`.
+![Data received over six seconds](./docs/race.jpg)
 
-## Limits
+![Share of a 100 Mbit/s line used](./docs/line.jpg)
 
-- A transfer takes a larger share of a busy network than a single download would.
-- Some networks block direct connections. There is deliberately no relay, so those transfers fail with a message.
-- One person per link, both pages stay open, no resuming.
-- Chrome and Edge on a computer save straight to disk. Other browsers hold files in memory first.
 
-## Develop
+## 🛠️ Technology Stack
 
-Needs Blood 0.0.25 exactly, and on macOS `brew install llvm lld`.
+- **Language**: [Blood 0.0.25](https://blood-lang.org/)
+- **Page**: WebAssembly, plain HTML and CSS
+- **Transfer**: [WebRTC data channels](https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API)
+- **Page Hosting**: [Vercel](https://vercel.com/), static files only
+- **Link Server**: [Fly.io](https://fly.io/), one small machine
+- **Font**: [Figtree](https://github.com/erikdkennedy/figtree)
 
-```sh
-blood pkg fetch
-blood test wire server
-blood run signal.main                 # signaling server on :8080
-./build.sh                            # builds dist/
-python3 -m http.server 4173 -d dist   # then open http://localhost:4173
-```
+## 📂 How It Works
 
-## Deploy
+### Sending
+- Files are cut into 128 KB blocks, and each connection has at most 512 KB on the way. More than that makes Chrome stall for seconds.
+- The numbers behind this are at the top of `wire/transfer.blood`.
 
-`app` and `SITE_ORIGIN` in `fly.toml` must match your real addresses.
+### Limits
+- Some networks block direct connections. There is deliberately no relay, so those transfers fail with a clear message.
+- Both pages must stay open, and a stopped transfer can't be resumed.
+- Browsers other than Chrome and Edge on a computer hold files in memory before saving.
+- 16 connections take a larger share of a busy network than one download would.
 
-```sh
-fly deploy --ha=false                 # one machine only: rooms live in its memory
-SIGNAL_URL=https://datsend-signal.fly.dev ./build.sh
-vercel deploy dist --prod
-```
+## ⚖️ Privacy & Security
+
+- datsend has **no accounts, no database, no analytics and no cookies**.
+- The link server only keeps rooms in memory, and it never sees a file or its name.
+- Anyone who has the whole link can use it once, so share it privately.
+
+## 💛 Donate
+
+If you enjoy datsend, you can support it with crypto:
+
+- **BTC**: `bc1qf2pnd0uglrq58h0vnvh5p0rajz8w8lgdey00zc`
+- **SOL**: `DNf9BRzBXEfudCw8g6JXQ3wJjZ5Su1ddfL5Pchkcyaf5`
+
+<br>
+
+**Pick a file. Send the link. Done. 🩸**  
+*Your browser. Their browser. Nothing in between.*

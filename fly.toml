@@ -3,7 +3,7 @@ primary_region = "fra"
 
 [env]
   # The site's exact address. Only pages from here may use the server.
-  SITE_ORIGIN = "https://datsend.vercel.app"
+  SITE_ORIGIN = "https://send.datwalkerv.app"
 
 [http_service]
   internal_port = 8080
