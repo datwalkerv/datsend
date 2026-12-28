@@ -284,6 +284,7 @@ priv fn hang_up(s: App) needs { Js } {
 
 priv fn finish(mut s: App, phase: Phase, title: str, detail: str) needs { Js } {
     s.phase = phase
+    Js.set(el("home"), "inert", FALSE)
     set_text("done-title", title)
     set_text("done-text", detail)
     show("done")
@@ -538,6 +539,8 @@ priv fn channel_open(mut s: App, i: u64) needs { Js } {
     }
     if !(s.phase is .Connecting) { return }
     s.phase = .Offered
+    // A stray click on the logo would end the transfer.
+    Js.set(el("home"), "inert", TRUE)
     // Signaling is over.
     let _ = call0(s.mail, "close")
     if !s.sender { return }

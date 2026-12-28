@@ -11,7 +11,9 @@ body { margin: 0; min-height: 100svh; background: #000; color: #fff; overflow-x:
 main { width: min(100% - 48px, 1440px); margin: 0 auto; padding-bottom: 72px; }
 
 header { display: grid; place-items: center; height: 124px; overflow: clip; }
-.mark { overflow: visible; height: 92px; max-width: calc(100% - 32px); fill: #fff; }
+.mark { overflow: visible; height: 92px; max-width: calc(100vw - 32px); fill: #fff; }
+#home { display: flex; }
+#home:focus-visible { outline: 2px solid #fff; }
 .blood { fill: var(--hot); }
 .wave { animation: flow 5s linear infinite; }
 @keyframes flow { to { transform: translateX(200px); } }
