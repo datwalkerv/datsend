@@ -190,7 +190,7 @@ priv fn on_event(mut s: App, event: u32, ok: bool, v: u32) needs { Js } {
             return Js.set(loc, "href", Js.get(loc, "pathname"))
         }
         T_LEAVE => return hang_up(s)
-        T_COPIED => return set_text("copy", if ok { "Copied" } else { "Copy failed, select the link" })
+        T_COPIED => return set_text("copy", if ok { "Copied. Now send it" } else { "Copy failed, select the link" })
         _ => ()
     }
     // Late answers to things already given up on.
@@ -740,6 +740,7 @@ priv fn offer(mut s: App) needs { Js } {
     if !can_pick_folder() && s.total > MEMORY_WARN {
         set_text("offer-note", "This browser has to hold the files in memory until they finish, which may fail at this size. Chrome or Edge on a computer can save straight to disk.")
     }
+    if can_pick_folder() { set_text("offer-note", "Next you'll pick a folder. Saving starts right after.") }
     show("offer")
 }
 
