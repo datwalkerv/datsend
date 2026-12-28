@@ -35,8 +35,11 @@ fn set_text(id: str, s: str) needs { Js } { Js.set(el(id), "textContent", Js.tex
 
 fn set_hidden(id: str, hidden: bool) needs { Js } { Js.set(el(id), "hidden", flag(hidden)) }
 
+fn body() -> u32 needs { Js } { Js.get(Js.get(WINDOW, "document"), "body") }
+
 /// Shows one screen. Focus follows it, so keyboard and screen reader users land there too.
 fn show(view: str) needs { Js } {
+    Js.set(body(), "className", Js.text(""))
     for v in VIEWS { set_hidden(v, v != view) }
     let _ = call0(el("$view-title"), "focus")
 }

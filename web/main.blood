@@ -27,7 +27,7 @@ priv const TICK_MS: f64 = 250.0
 priv const T_START: u32 = 0
 priv const T_PICKED: u32 = 1
 priv const T_DROPPED: u32 = 2
-priv const T_IGNORE: u32 = 3
+priv const T_DRAG: u32 = 3
 priv const T_COPY: u32 = 4
 priv const T_COPIED: u32 = 5
 priv const T_JOIN: u32 = 6
@@ -61,6 +61,11 @@ priv const T_CLOSED: u32 = 33
 priv const T_EXPIRED: u32 = 34
 priv const T_HOME: u32 = 35
 priv const T_TICK: u32 = 36
+priv const T_DRAG_OUT: u32 = 37
+priv const T_BLINKED: u32 = 38
+
+// Long enough to be fully dark on a slow frame too. Goes with the transition on `.dark::after` in style.css.
+priv const BLINK_MS: f64 = 260.0
 
 @derive(Copy, Eq)
 priv enum Phase {
@@ -190,14 +195,20 @@ priv fn on_event(mut s: App, event: u32, ok: bool, v: u32) needs { Js } {
             return Js.set(loc, "href", Js.get(loc, "pathname"))
         }
         T_LEAVE => return hang_up(s)
-        T_COPIED => return set_text("copy", if ok { "Copied. Now send it" } else { "Copy failed, select the link" })
+        T_COPIED => return set_text("copy", if ok { "Copied" } else { "Copy failed, select the link" })
         _ => ()
     }
     // Late answers to things already given up on.
     if s.phase is .Done | .Failed { return }
     match tag {
         T_PICKED => choose(mut s, Js.get(Js.get(v, "target"), "files"))
-        T_DROPPED => dropped(mut s, v)
+        T_DRAG => Js.set(el("drop"), "className", Js.text("panel over"))
+        T_BLINKED => show("share")
+        T_DRAG_OUT => Js.set(el("drop"), "className", Js.text("panel"))
+        T_DROPPED => {
+            Js.set(el("drop"), "className", Js.text("panel"))
+            dropped(mut s, v)
+        }
         T_COPY => {
             let write = call1(Js.get(Js.get(WINDOW, "navigator"), "clipboard"), "writeText", Js.get(el("link"), "value"))
             Js.wait(write, T_COPIED)
@@ -258,7 +269,8 @@ priv fn on_event(mut s: App, event: u32, ok: bool, v: u32) needs { Js } {
 
 priv fn start(mut s: App) needs { Js } {
     Js.listen(el("files"), "change", T_PICKED, 0)
-    Js.listen(WINDOW, "dragover", T_IGNORE, 1)
+    Js.listen(WINDOW, "dragover", T_DRAG, 1)
+    Js.listen(WINDOW, "dragleave", T_DRAG_OUT, 0)
     Js.listen(WINDOW, "drop", T_DROPPED, 1)
     Js.listen(el("copy"), "click", T_COPY, 0)
     Js.listen(el("connect"), "click", T_JOIN, 0)
@@ -421,8 +433,11 @@ priv fn mail_open(mut s: App) needs { Js } {
     let loc = Js.get(WINDOW, "location")
     Js.set(el("link"), "value", Js.text("${text_at(loc, "origin")}${text_at(loc, "pathname")}#${s.link.to_text()}"))
     for item in s.items { let _ = add_row("share-list", item.name, wire.human_size(item.size)) }
+    set_text("share-total", summary(s))
     after(LINK_MS, T_EXPIRED)
-    show("share")
+    // Blink: go dark, swap the screen out of sight, and let `show` bring the light back.
+    Js.set(body(), "className", Js.text("dark"))
+    after(BLINK_MS, T_BLINKED)
 }
 
 priv fn send_letter(mut s: App, kind: wire.Kind, plain: str) needs { Js } {
@@ -546,7 +561,7 @@ priv fn channel_open(mut s: App, i: u64) needs { Js } {
     if !s.sender { return }
     for item in s.items { say(s, .File { size: item.size, name: item.name.clone() }) }
     say(s, .Listed)
-    set_text("share-status", "Connected. Waiting for them to save the files.")
+    set_text("share-status", "Connected. Waiting for them to press save")
     // Ready by the time they press Save.
     for n in 1..=LANES_AT_ONCE { open_lane(mut s, n) }
 }
@@ -743,7 +758,7 @@ priv fn offer(mut s: App) needs { Js } {
     if !can_pick_folder() && s.total > MEMORY_WARN {
         set_text("offer-note", "This browser has to hold the files in memory until they finish, which may fail at this size. Chrome or Edge on a computer can save straight to disk.")
     }
-    if can_pick_folder() { set_text("offer-note", "Next you'll pick a folder. Saving starts right after.") }
+    if can_pick_folder() { set_text("offer-note", "Next, pick a folder to save them in.") }
     show("offer")
 }
 
@@ -930,7 +945,7 @@ priv fn hand_over(mut s: App) needs { Js } {
 
 priv fn summary(s: App) -> str {
     let n = s.items.len()
-    if n == 1 { wire.human_size(s.total) } else { "$n files, ${wire.human_size(s.total)}" }
+    if n == 1 { "1 file, ${wire.human_size(s.total)}" } else { "$n files, ${wire.human_size(s.total)}" }
 }
 
 priv fn now_ms() -> f64 needs { Js } { Js.to_num(call0(Js.get(WINDOW, "performance"), "now")) }
@@ -939,8 +954,6 @@ priv fn moving(mut s: App) needs { Js } {
     s.phase = .Moving
     s.started_at = now_ms()
     set_text("moving-title", if s.sender { "Sending" } else { "Receiving" })
-    set_text("end-a", if s.sender { "You" } else { "Them" })
-    set_text("end-b", if s.sender { "Them" } else { "You" })
     progress(mut s)
     show("moving")
 }
@@ -949,9 +962,14 @@ priv fn progress(mut s: App) needs { Js } {
     let now = now_ms()
     if now - s.drawn_at < 100.0 && s.landed < s.total { return }
     s.drawn_at = now
-    let part = if s.total == 0 { 0.0 } else { s.landed.to_f64() / s.total.to_f64() }
+    let part = if s.total == 0 { 1.0 } else { s.landed.to_f64() / s.total.to_f64() }
     Js.set(el("bar"), "value", Js.num(part))
     let ms = now - s.started_at
-    let rate = if ms > 500.0 { ", ${wire.human_size((s.landed.to_f64() * 1000.0 / ms).to_u64())}/s" } else { "" }
-    set_text("moving-text", "${wire.human_size(s.landed)} of ${wire.human_size(s.total)}$rate")
+    set_text("percent", "${(part * 100.0).to_u64()}%")
+    set_text("moving-text", "${wire.human_size(s.landed)} of ${wire.human_size(s.total)}")
+    if ms < 1000.0 || s.landed == 0 { return }
+    let per_second = s.landed.to_f64() * 1000.0 / ms
+    let left = ((s.total - s.landed).to_f64() / per_second).to_u64() + 1
+    let time = if left < 60 { "$left s" } else if left < 3600 { "${left / 60 + 1} min" } else { "${left / 3600} h ${left % 3600 / 60} min" }
+    set_text("moving-rate", "${wire.human_size(per_second.to_u64())}/s, about $time left")
 }
