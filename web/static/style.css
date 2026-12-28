@@ -11,8 +11,12 @@ body { display: flex; flex-direction: column; min-height: 100svh; padding: var(-
 body::before { content: ""; position: fixed; z-index: -1; inset: -5%; background: url(silk.webp) center / cover; animation: drift 50s ease-in-out infinite alternate; }
 @keyframes drift { from { transform: translate(-2.2%, 1.6%) scale(1); } to { transform: translate(2.2%, -1.6%) scale(1.07); } }
 
-header { height: var(--top); }
+header { display: flex; justify-content: space-between; align-items: flex-start; height: var(--top); }
 #home { display: inline-block; }
+#star { display: flex; margin: -6px 0; background: #f6f8fa; color: #1f2328; font-size: .9375rem; font-weight: 600; line-height: 36px; text-decoration: none; }
+#star span { display: flex; align-items: center; gap: 8px; padding: 0 12px; transition: background .2s; }
+#star svg { width: 18px; height: 18px; }
+#stars { border-left: 1px solid #d1d9e0; background: #fff; font-variant-numeric: tabular-nums; }
 #home svg { display: block; height: 24px; fill: #fff; }
 
 main { flex: 1; display: grid; align-items: end; }
@@ -72,7 +76,7 @@ h2 { padding: 8px 8px 0; font-size: 1rem; font-weight: 600; }
 body::after { content: ""; position: fixed; z-index: 1; inset: 0; background: #080001; opacity: 0; pointer-events: none; transition: opacity .55s ease-out; }
 .dark::after { opacity: 1; transition: opacity .13s ease-in; }
 
-@media (hover: hover) { button:hover:enabled, .panel:hover .button { background: #c8120d; } }
+@media (hover: hover) { #star:hover span { background: #e6eaef; } button:hover:enabled, .panel:hover .button { background: #c8120d; } }
 @media (max-width: 860px) {
   :root { --top: 52px; }
   section { grid-template-columns: minmax(0, 1fr); gap: 28px; }

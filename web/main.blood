@@ -63,6 +63,8 @@ priv const T_HOME: u32 = 35
 priv const T_TICK: u32 = 36
 priv const T_DRAG_OUT: u32 = 37
 priv const T_BLINKED: u32 = 38
+priv const T_REPO: u32 = 39
+priv const T_STARS: u32 = 40
 
 // Long enough to be fully dark on a slow frame too. Goes with the transition on `.dark::after` in style.css.
 priv const BLINK_MS: f64 = 260.0
@@ -195,6 +197,16 @@ priv fn on_event(mut s: App, event: u32, ok: bool, v: u32) needs { Js } {
             return Js.set(loc, "href", Js.get(loc, "pathname"))
         }
         T_LEAVE => return hang_up(mut s)
+        // Without a count, the button still works.
+        T_REPO => {
+            if ok && Js.truthy(Js.get(v, "ok")) == 1 { Js.wait(call0(v, "json"), T_STARS) }
+            return
+        }
+        T_STARS => {
+            if !ok { return }
+            set_text("stars", "${num_at(v, "stargazers_count").to_u64()}")
+            return set_hidden("stars", false)
+        }
         T_COPIED => return set_text("copy", if ok { "Copied" } else { "Copy failed, select the link" })
         _ => ()
     }
@@ -278,6 +290,7 @@ priv fn start(mut s: App) needs { Js } {
     Js.listen(el("again"), "click", T_HOME, 0)
     Js.listen(WINDOW, "hashchange", T_RELOAD, 0)
     Js.listen(WINDOW, "pagehide", T_LEAVE, 0)
+    Js.wait(call1(WINDOW, "fetch", Js.text("https://api.github.com/repos/datwalkerv/datsend")), T_REPO)
     let hash = text_at(Js.get(WINDOW, "location"), "hash")
     if hash.len() < 2 { return show("pick") }
     s.sender = false
