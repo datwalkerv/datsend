@@ -1,0 +1,8 @@
+/// The signaling server: passes three short sealed messages between two browsers.
+Package {
+    name: "signal"
+    entry: "signal.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

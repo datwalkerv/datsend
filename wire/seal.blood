@@ -1,0 +1,58 @@
+/// Seals the three connection messages so the signaling server can neither read nor replace them.
+/// The key comes from the secret in the share link, which never leaves the two browsers.
+namespace wire
+
+pub const NONCE_LEN: u64 = 12
+
+/// What a message is for. It is authenticated, so one kind can't be passed off as another.
+@derive(Copy, Eq, Show)
+pub enum Kind { Ready, Offer, Answer }
+
+@derive(Eq, Show)
+pub struct Link { room: str, secret: [u8; 32] }
+
+/// `room.secret`, the part of the share link after `#`.
+pub fn Link.to_text(l: Link) -> str { "${l.room}.${std.enc.hex_32(l.secret)}" }
+
+pub fn Link.parse(s: str) -> Option<Link> {
+    if s.len() != 97 || s.byte(32) != '.' || !std.enc.is_lower_hex(s[0..32]) { return .None }
+    let secret: [u8; 32] = [0; 32]
+    let n = std.enc.hex_decode(s[33..97], mut secret) ?? 0
+    if n != 32 { return .None }
+    .Some(Link { room: s[0..32].clone(), secret })
+}
+
+priv fn kind_aad(k: Kind) -> str {
+    match k {
+        .Ready => "ready"
+        .Offer => "offer"
+        .Answer => "answer"
+    }
+}
+
+pub fn Link.key(l: Link) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    let prk = std.crypto.hkdf_sha256_extract("datsend v1", l.secret)
+    // Only an oversized request can fail. Stop rather than ever go on with an all-zero key.
+    assert (try std.crypto.hkdf_sha256_expand_into(prk, "signal ${l.room}", mut key)) is .Ok(_)
+    key
+}
+
+/// `nonce` must be fresh random bytes every time.
+pub fn seal(key: [u8; 32], kind: Kind, nonce: [u8; 12], plain: str) -> str fails { std.crypto.AeadSealError } {
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, kind_aad(kind), plain, mut out)?
+    "${std.enc.hex_str(nonce)}${std.enc.hex_str(out)}"
+}
+
+pub fn unseal(key: [u8; 32], kind: Kind, sealed: str) -> Option<str> {
+    try {
+        let raw = std.enc.hex_decode_vec(sealed)?
+        if raw.len() < NONCE_LEN + 16 { return .None }
+        let nonce: [u8; 12] = [0; 12]
+        for i in 0..NONCE_LEN { nonce[i] = raw[i] }
+        let out = std.bytes.Bytes.new()
+        std.crypto.chacha20_poly1305_open(key, nonce, kind_aad(kind), raw.view_of()[NONCE_LEN..raw.len()], mut out)?
+        .Some(out.to_str()?)
+    } catch { _ => .None }
+}

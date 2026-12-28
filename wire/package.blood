@@ -1,0 +1,3 @@
+/// The parts of the client that need no browser: sealing, links, control messages, file names.
+/// Kept apart from `web` so its tests run natively, without wasm-only linker flags.
+Package { name: "wire", caps: [] }

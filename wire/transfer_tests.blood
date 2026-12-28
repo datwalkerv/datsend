@@ -1,0 +1,89 @@
+namespace wire
+
+test "control messages survive a round trip" {
+    for c in [Control.File { size: 12, name: "two words.txt" }, .Listed, .Start, .Ack(99), .Finished, .Got(7), .Block { n: 3, size: 9 }, .Offer { lane: 1, sdp: "v=0\r\na b\r\n" }, .Answer { lane: 2, sdp: "v=0" }] {
+        assert Control.parse(c.to_text()) == .Some(c.clone())
+    }
+}
+
+test "nonsense from the other side is refused" {
+    for s in ["", "file", "file ", "file x name", "file 5", "file -1 a", "ack", "ack ", "ack 1x", "ack 99999999999999999999", "file 9007199254740993 a", "START", "block 1", "block 1 x", "offer", "offer x y", "got"] {
+        assert Control.parse(s) is .None
+    }
+}
+
+test "file names can't escape the folder or disguise themselves" {
+    assert safe_name("../../etc/passwd") == ".._.._etc_passwd"
+    assert safe_name("..\\evil") == ".._evil"
+    assert safe_name("..") == "file"
+    assert safe_name(".") == "file"
+    assert safe_name("  ") == "file"
+    assert safe_name("") == "file"
+    assert safe_name("a\nb") == "a_b"
+    assert safe_name("photo\u{202e}gpj.exe") == "photogpj.exe"
+    assert safe_name(".gitignore") == ".gitignore"
+    assert safe_name("árvíztűrő.pdf") == "árvíztűrő.pdf"
+}
+
+test "long names keep their extension and stay valid text" {
+    let long: str = ""
+    for _i in 0..200 { long.push("ű") }
+    long.push(".jpeg")
+    let s = safe_name(long)
+    assert s.len() <= 180 && s.ends_with(".jpeg")
+}
+
+test "taken names get a number before the extension" {
+    assert numbered("photo.jpg", 0) == "photo.jpg"
+    assert numbered("photo.jpg", 2) == "photo (2).jpg"
+    assert numbered("a.tar.gz", 1) == "a.tar (1).gz"
+    assert numbered(".env", 1) == ".env (1)"
+}
+
+test "sizes read well" {
+    assert human_size(0) == "0 B"
+    assert human_size(999) == "999 B"
+    assert human_size(1000) == "1.0 kB"
+    assert human_size(2_147_483_648) == "2.1 GB"
+    assert human_size(std.u64.MAX) == "18446.7 PB"
+}
+
+test "files are cut into blocks that never span two files" {
+    let p = Plan { sizes: [0, BLOCK + 5, 0, 3, 0] }
+    assert p.next() == .Some(Block { n: 0, file: 1, offset: 0, size: BLOCK, end: BLOCK })
+    assert p.next() == .Some(Block { n: 1, file: 1, offset: BLOCK, size: 5, end: BLOCK + 5 })
+    assert p.next() == .Some(Block { n: 2, file: 3, offset: 0, size: 3, end: BLOCK + 8 })
+    assert p.next() is .None
+}
+
+test "blocks come out in order, once, however they arrive" {
+    let b = Inbox { plan: Plan { sizes: [BLOCK * 2 + 5] } }
+    assert b.judge(2, 5, 0) == .Wanted
+    assert b.fill(2, [(12u32, 5u64)])
+    assert b.take().is_empty()
+    assert b.judge(2, 5, 0) == .Repeat
+    assert !b.fill(2, [(99u32, 5u64)])
+    assert b.judge(0, BLOCK, 0) == .Wanted
+    assert b.fill(0, [(10u32, BLOCK)])
+    assert b.take() == [(10u32, BLOCK)]
+    assert b.judge(0, BLOCK, 0) == .Repeat
+    assert !b.fill(0, [(98u32, BLOCK)])
+    assert b.fill(1, [(11u32, BLOCK)])
+    assert b.take() == [(11u32, BLOCK), (12u32, 5u64)]
+    assert b.judge(3, 5, 0) == .Refused
+}
+
+test "blocks that would break the limits are refused" {
+    let b = Inbox { plan: Plan { sizes: [MAX_IN_FLIGHT * 2] } }
+    let last = MAX_IN_FLIGHT / BLOCK - 1
+    assert b.judge(0, BLOCK - 1, 0) == .Refused
+    assert b.judge(0, 0, 0) == .Refused
+    assert b.judge(0, BLOCK + 1, 0) == .Refused
+    assert b.judge(last, BLOCK, 0) == .Wanted
+    assert b.judge(last + 1, BLOCK, 0) == .Refused
+    assert b.judge(last + 1, BLOCK, BLOCK) == .Wanted
+    assert b.judge(std.u64.MAX, BLOCK, 0) == .Refused
+    let tiny = Inbox { plan: Plan { sizes: Vec.filled<u64>(MAX_BLOCKS + 1, 1) } }
+    assert tiny.judge(MAX_BLOCKS - 1, 1, 0) == .Wanted
+    assert tiny.judge(MAX_BLOCKS, 1, 0) == .Refused
+}

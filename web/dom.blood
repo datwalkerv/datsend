@@ -1,0 +1,71 @@
+/// Small helpers over the bridge.
+namespace datsend
+
+priv const VIEWS: [str; 6] = ["pick", "share", "join", "offer", "moving", "done"]
+
+fn text_of(h: u32) -> str needs { Js } {
+    let raw: Vec<u8> = Vec.filled(Js.size(h).to_u64(), 0)
+    Js.read(h, mut raw)
+    std.text.from_utf8_lossy(raw)
+}
+
+fn text_at(h: u32, key: str) -> str needs { Js } { text_of(Js.get(h, key)) }
+
+fn num_at(h: u32, key: str) -> f64 needs { Js } { Js.to_num(Js.get(h, key)) }
+
+fn flag(b: bool) -> u32 { if b { TRUE } else { FALSE } }
+
+fn call0(h: u32, method: str) -> u32 needs { Js } { Js.call(h, method) }
+
+fn call1(h: u32, method: str, a: u32) -> u32 needs { Js } {
+    Js.arg(a)
+    Js.call(h, method)
+}
+
+fn new0(name: str) -> u32 needs { Js } { Js.construct(WINDOW, name) }
+
+fn new1(name: str, a: u32) -> u32 needs { Js } {
+    Js.arg(a)
+    Js.construct(WINDOW, name)
+}
+
+fn el(id: str) -> u32 needs { Js } { call1(Js.get(WINDOW, "document"), "getElementById", Js.text(id)) }
+
+fn set_text(id: str, s: str) needs { Js } { Js.set(el(id), "textContent", Js.text(s)) }
+
+fn set_hidden(id: str, hidden: bool) needs { Js } { Js.set(el(id), "hidden", flag(hidden)) }
+
+/// Shows one screen. Focus follows it, so keyboard and screen reader users land there too.
+fn show(view: str) needs { Js } {
+    for v in VIEWS { set_hidden(v, v != view) }
+    let _ = call0(el("$view-title"), "focus")
+}
+
+/// Adds `<li>name <span>note</span></li>` to a list and returns the `<li>`. Text only, never HTML.
+fn add_row(list: str, name: str, note: str) -> u32 needs { Js } {
+    let doc = Js.get(WINDOW, "document")
+    let li = call1(doc, "createElement", Js.text("li"))
+    let label = call1(doc, "createElement", Js.text("bdi"))
+    Js.set(label, "textContent", Js.text(name))
+    let _ = call1(li, "append", label)
+    let size = call1(doc, "createElement", Js.text("span"))
+    Js.set(size, "textContent", Js.text(note))
+    let _ = call1(li, "append", size)
+    let _ = call1(el(list), "append", li)
+    li
+}
+
+fn random_bytes(n: u32) -> Vec<u8> needs { Js } {
+    let arr = new1("Uint8Array", Js.num(n.to_f64()))
+    let _ = call1(Js.get(WINDOW, "crypto"), "getRandomValues", arr)
+    // Predictable keys would be worse than no transfer at all.
+    assert Js.threw() == 0
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    Js.read(arr, mut out)
+    out
+}
+
+/// Fires `tag` once after `ms`.
+fn after(ms: f64, tag: u32) needs { Js } {
+    Js.listen(call1(Js.get(WINDOW, "AbortSignal"), "timeout", Js.num(ms)), "abort", tag, 0)
+}

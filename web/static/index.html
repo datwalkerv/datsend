@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="signal" content="__SIGNAL_URL__">
+<meta name="description" content="Send files straight from your browser to someone else's. Nothing is uploaded.">
+<meta name="referrer" content="no-referrer">
+<title>datsend</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="bridge.js"></script>
+</head>
+<body>
+<header>datsend</header>
+<main>
+  <noscript><p>datsend needs JavaScript and WebAssembly to connect the two browsers.</p></noscript>
+  <p id="crashed" role="alert">Something broke. Reload the page to start over.</p>
+
+  <section id="pick" hidden>
+    <h1 id="pick-title" tabindex="-1">Send files straight to someone</h1>
+    <p>They go from your browser to theirs. Nothing is uploaded or stored.</p>
+    <label class="drop">
+      <input id="files" type="file" multiple>
+      <strong>Choose files</strong>
+      <span>or drop them anywhere here</span>
+    </label>
+    <p id="pick-note" class="note" role="status"></p>
+  </section>
+
+  <section id="share" hidden>
+    <h1 id="share-title" tabindex="-1">Send this link</h1>
+    <p>It works once, for one person. Keep this page open until they have the files.</p>
+    <div class="link">
+      <input id="link" readonly aria-label="Share link">
+      <button id="copy">Copy link</button>
+    </div>
+    <p id="share-status" class="note" role="status">Waiting for them to open it.</p>
+    <ul id="share-list" class="files" aria-label="Files"></ul>
+  </section>
+
+  <section id="join" hidden>
+    <h1 id="join-title" tabindex="-1">Someone wants to send you files</h1>
+    <p>You'll see what they are before anything is saved. Connecting shows both of you each other's IP address.</p>
+    <button id="connect">Connect</button>
+  </section>
+
+  <section id="offer" hidden>
+    <h1 id="offer-title" tabindex="-1">Ready to receive</h1>
+    <p id="offer-total"></p>
+    <ul id="offer-list" class="files" aria-label="Files"></ul>
+    <button id="save">Save files</button>
+    <p id="offer-note" class="note" role="status"></p>
+  </section>
+
+  <section id="moving" hidden>
+    <h1 id="moving-title" tabindex="-1">Sending</h1>
+    <p>Keep this page open.</p>
+    <div class="wire">
+      <span id="end-a">You</span>
+      <progress id="bar" max="1" value="0" aria-label="Progress"></progress>
+      <span id="end-b">Them</span>
+    </div>
+    <p id="moving-text" class="note"></p>
+  </section>
+
+  <section id="done" hidden>
+    <h1 id="done-title" tabindex="-1">Done</h1>
+    <p id="done-text" role="status"></p>
+    <ul id="done-list" class="files" aria-label="Downloads"></ul>
+    <button id="again">Send files</button>
+  </section>
+</main>
+</body>
+</html>

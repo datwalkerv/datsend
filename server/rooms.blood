@@ -1,0 +1,104 @@
+/// Rooms and their mailboxes. No clock or sockets here: callers pass the time in.
+namespace signal
+
+pub const ROOM_TTL_MS: u64 = 3_600_000
+pub const MAX_ROOMS: u64 = 10_000
+pub const MAX_ROOMS_PER_IP: u64 = 20
+/// Both directions together. One transfer needs three.
+pub const MAX_LETTERS: u64 = 8
+pub const MAX_LETTER_BYTES: u64 = 16_384
+
+@derive(Copy, Eq, Show)
+pub enum Role { Sender, Receiver }
+
+pub fn Role.other(r: Role) -> Role { if r is .Sender { .Receiver } else { .Sender } }
+
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// No such room, or a wrong token. Callers can't tell which.
+    NotFound
+    AlreadyJoined
+    SenderGone
+    TooMany
+    BadLetter
+}
+
+pub struct Letter { pub to: Role, pub text: str }
+
+priv struct Room {
+    priv sender_token: str
+    /// Empty until someone joins.
+    priv receiver_token: str = ""
+    priv ip: str
+    priv expires_ms: u64
+    priv letters: Vec<Letter> = []
+}
+
+pub struct Board { priv rooms: std.SecureMap<str, Room> }
+
+pub fn Board.new(key: std.crypto.SipKey) -> Board {
+    Board { rooms: std.SecureMap.with_key<str, Room>(key) }
+}
+
+pub fn Board.open_room(mut b: Board, id: str, token: str, ip: str, now_ms: u64) fails { Refused } {
+    b.rooms.retain { _, r => r.expires_ms > now_ms }
+    if b.rooms.len() >= MAX_ROOMS { fail .TooMany }
+    let mine: u64 = 0
+    for r in b.rooms.values_view() {
+        if r.ip == ip { mine += 1 }
+    }
+    if mine >= MAX_ROOMS_PER_IP { fail .TooMany }
+    b.rooms.insert(id.clone(), Room {
+        sender_token: token.clone()
+        ip: ip.clone()
+        expires_ms: now_ms + ROOM_TTL_MS
+    })
+}
+
+priv fn live_room(b: Board, id: str, now_ms: u64) -> u64 fails { Refused } {
+    let .Some(i) = b.rooms.index_of_str_opt(id) else { fail .NotFound }
+    if b.rooms.values_view()[i].expires_ms <= now_ms { fail .NotFound }
+    i
+}
+
+/// Lets in the first receiver only.
+pub fn Board.join(mut b: Board, id: str, token: str, sender_online: bool, now_ms: u64) fails { Refused } {
+    let i = live_room(b, id, now_ms)?
+    if !b.rooms.values_view()[i].receiver_token.is_empty() { fail .AlreadyJoined }
+    if !sender_online { fail .SenderGone }
+    b.rooms.with_value_mut(i) { mut r => r.receiver_token = token.clone() }
+}
+
+/// Which side `token` belongs to.
+pub fn Board.role(b: Board, id: str, token: str, now_ms: u64) -> Role fails { Refused } {
+    let i = live_room(b, id, now_ms)?
+    let rooms = b.rooms.values_view()
+    if std.crypto.ct_eq(rooms[i].sender_token, token) { return .Sender }
+    if !rooms[i].receiver_token.is_empty() && std.crypto.ct_eq(rooms[i].receiver_token, token) { return .Receiver }
+    fail .NotFound
+}
+
+/// Stores a letter from `from` and returns its number, counting from 1.
+pub fn Board.post(mut b: Board, id: str, from: Role, text: [u8], now_ms: u64) -> u64 fails { Refused } {
+    let i = live_room(b, id, now_ms)?
+    if text.is_empty() || text.len() > MAX_LETTER_BYTES { fail .BadLetter }
+    // Printable ASCII only, so a letter always fits on one event-stream line.
+    for c in text {
+        if c < '!' || c > '~' { fail .BadLetter }
+    }
+    let letter = Letter { to: from.other(), text: std.text.from_utf8_lossy(text) }
+    if b.rooms.values_view()[i].letters.len() >= MAX_LETTERS { fail .TooMany }
+    b.rooms.with_value_mut(i) { mut r => r.letters.push(letter.clone()) }
+    b.rooms.values_view()[i].letters.len()
+}
+
+/// Letters for `to` numbered above `after`, so a dropped stream can pick up where it left off.
+pub fn Board.letters_after(b: Board, id: str, to: Role, after: u64, now_ms: u64) -> Vec<(u64, str)> fails { Refused } {
+    let i = live_room(b, id, now_ms)?
+    let letters = b.rooms.values_view()[i].letters
+    let out: Vec<(u64, str)> = []
+    for n in 0..letters.len() {
+        if n >= after && letters[n].to == to { out.push((n + 1, letters[n].text.clone())) }
+    }
+    out
+}

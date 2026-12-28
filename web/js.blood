@@ -1,0 +1,33 @@
+/// Bindings to `static/bridge.js`. A handle names a JavaScript value until the current event ends;
+/// `Js.keep` makes it last until `Js.release`.
+namespace datsend
+
+pub const UNDEFINED: u32 = 0
+pub const WINDOW: u32 = 1
+pub const TRUE: u32 = 2
+pub const FALSE: u32 = 3
+
+pub extern service Js {
+    fn text(s: [u8]) -> u32 = "js_text"
+    fn num(n: f64) -> u32 = "js_num"
+    fn bytes(b: [u8]) -> u32 = "js_bytes"
+    fn get(h: u32, key: [u8]) -> u32 = "js_get"
+    fn set(h: u32, key: [u8], v: u32) = "js_set"
+    /// Queues one argument for the next `call` or `construct`.
+    fn arg(h: u32) = "js_arg"
+    fn call(h: u32, key: [u8]) -> u32 = "js_call"
+    fn construct(h: u32, key: [u8]) -> u32 = "js_construct"
+    /// 1 when the latest `call`, `construct` or `set` threw.
+    fn threw() -> u32 = "js_threw"
+    /// Sends `event` to `app_event` as `tag`. `prevent` 1 also cancels the browser's own handling.
+    fn listen(h: u32, event: [u8], tag: u32, prevent: u32) = "js_listen"
+    /// Sends the promise's outcome to `app_event` as `tag`.
+    fn wait(h: u32, tag: u32) = "js_wait"
+    fn to_num(h: u32) -> f64 = "js_to_num"
+    fn truthy(h: u32) -> u32 = "js_truthy"
+    /// Byte length of a string (as UTF-8), ArrayBuffer or typed array.
+    fn size(h: u32) -> u32 = "js_size"
+    fn read(h: u32, mut out: [u8]) = "js_read"
+    fn keep(h: u32) -> u32 = "js_keep"
+    fn release(h: u32) = "js_release"
+}

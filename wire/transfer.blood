@@ -1,0 +1,225 @@
+/// What the two browsers say to each other: text messages control the transfer, binary messages
+/// are file bytes in order. File edges come from the announced sizes.
+namespace wire
+
+/// Most bytes sent but not yet written to disk, over all lanes. This bounds memory on both sides.
+/// Twice what the lanes can hold, so one slow lane does not stop the rest.
+pub const MAX_IN_FLIGHT: u64 = 16 * 1024 * 1024
+/// The unit handed to a lane.
+pub const BLOCK: u64 = 128 * 1024
+/// Bounds bookkeeping when files are tiny.
+pub const MAX_BLOCKS: u64 = 1024
+/// Connections used at once. Each has its own speed control, so together they go faster over distance.
+pub const LANES: u64 = 16
+/// Most bytes one lane may have on the way. Measured: Chrome overruns its own buffers from about
+/// 1 MiB and then crawls for seconds.
+pub const LANE_WINDOW: u64 = 512 * 1024
+/// How often the receiver reports what a lane delivered.
+pub const LANE_REPORT: u64 = 128 * 1024
+/// Largest single message every current browser accepts.
+pub const PIECE: u64 = 64 * 1024
+pub const MAX_FILES: u64 = 10_000
+priv const MAX_NAME: u64 = 180
+
+@derive(Eq, Show)
+pub enum Control {
+    /// Sender: one file on offer.
+    File { size: u64, name: str }
+    /// Sender: that was the whole list.
+    Listed
+    /// Receiver: send them.
+    Start
+    /// Receiver: this many bytes in total are safely written.
+    Ack(u64)
+    /// Receiver: every file is complete.
+    Finished
+    /// Sets up an extra lane, over the first one.
+    Offer { lane: u64, sdp: str }
+    Answer { lane: u64, sdp: str }
+    /// Sender, on any lane: the next `size` bytes here are block `n`.
+    Block { n: u64, size: u64 }
+    /// Receiver, on any lane: this many file bytes have come through this lane.
+    Got(u64)
+}
+
+pub fn Control.to_text(c: Control) -> str {
+    match c {
+        .File { size, name } => "file $size $name"
+        .Listed => "listed"
+        .Start => "start"
+        .Ack(n) => "ack $n"
+        .Finished => "finished"
+        .Offer { lane, sdp } => "offer $lane $sdp"
+        .Answer { lane, sdp } => "answer $lane $sdp"
+        .Block { n, size } => "block $n $size"
+        .Got(n) => "got $n"
+    }
+}
+
+pub fn Control.parse(s: str) -> Option<Control> {
+    if s == "listed" { return .Some(.Listed) }
+    if s == "start" { return .Some(.Start) }
+    if s == "finished" { return .Some(.Finished) }
+    try {
+        if s.starts_with("ack ") { return .Some(.Ack(std.num.parse_u64(s[4..])?)) }
+        if s.starts_with("file ") {
+            let gap = s.find_from(" ", 5)?
+            // JavaScript sizes are exact only up to 2^53.
+            let size = std.num.parse_u64(s[5..gap])?
+            if size > 9_007_199_254_740_992 { return .None }
+            return .Some(.File { size, name: safe_name(s[gap + 1..]) })
+        }
+        if s.starts_with("got ") { return .Some(.Got(std.num.parse_u64(s[4..])?)) }
+        if s.starts_with("block ") {
+            let gap = s.find_from(" ", 6)?
+            return .Some(.Block { n: std.num.parse_u64(s[6..gap])?, size: std.num.parse_u64(s[gap + 1..])? })
+        }
+        if s.starts_with("offer ") {
+            let gap = s.find_from(" ", 6)?
+            return .Some(.Offer { lane: std.num.parse_u64(s[6..gap])?, sdp: s[gap + 1..].clone() })
+        }
+        if s.starts_with("answer ") {
+            let gap = s.find_from(" ", 7)?
+            return .Some(.Answer { lane: std.num.parse_u64(s[7..gap])?, sdp: s[gap + 1..].clone() })
+        }
+        .None
+    } catch { _ => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Block {
+    n: u64
+    file: u64
+    offset: u64
+    size: u64
+    /// Bytes in all blocks up to and including this one.
+    end: u64
+}
+
+/// Cuts the files into blocks. Both sides do this from the same list, so they always agree.
+/// A block never spans two files.
+pub struct Plan {
+    sizes: Vec<u64>
+    n: u64 = 0
+    file: u64 = 0
+    offset: u64 = 0
+    end: u64 = 0
+}
+
+pub fn Plan.next(mut p: Plan) -> Option<Block> {
+    while p.file < p.sizes.len() && p.offset == p.sizes[p.file] {
+        p.file += 1
+        p.offset = 0
+    }
+    if p.file == p.sizes.len() { return .None }
+    let size = std.num.min(BLOCK, p.sizes[p.file] - p.offset)
+    let b = Block { n: p.n, file: p.file, offset: p.offset, size, end: p.end + size }
+    p.n += 1
+    p.offset += size
+    p.end += size
+    .Some(b)
+}
+
+pub struct Slot {
+    block: Block
+    full: bool = false
+    /// Handles of the received pieces, with their sizes.
+    parts: Vec<(u32, u64)> = []
+}
+
+/// Puts blocks that arrive out of order back in order.
+pub struct Inbox {
+    plan: Plan
+    /// Number of the first block in `slots`.
+    base: u64 = 0
+    slots: Vec<Slot> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Wanted
+    /// Already here: a lost lane's blocks are sent again.
+    Repeat
+    Refused
+}
+
+/// Judges an announced block before any of it is kept. `landed` is how much is written so far.
+pub fn Inbox.judge(mut b: Inbox, n: u64, size: u64, landed: u64) -> Verdict {
+    if size == 0 || size > BLOCK { return .Refused }
+    if n < b.base { return .Repeat }
+    if n - b.base >= MAX_BLOCKS { return .Refused }
+    while b.slots.len() <= n - b.base {
+        let .Some(block) = b.plan.next() else { return .Refused }
+        b.slots.push(Slot { block })
+    }
+    let block = b.slots[n - b.base].block
+    if block.size != size || block.end - landed > MAX_IN_FLIGHT { return .Refused }
+    if b.slots[n - b.base].full { .Repeat } else { .Wanted }
+}
+
+/// Stores a complete block. False means it was already here and the caller still owns `parts`.
+pub fn Inbox.fill(mut b: Inbox, n: u64, parts: Vec<(u32, u64)>) -> bool {
+    if n < b.base || b.slots[n - b.base].full { return false }
+    b.slots[n - b.base].parts = parts.clone()
+    b.slots[n - b.base].full = true
+    true
+}
+
+/// Everything that is now in order.
+pub fn Inbox.take(mut b: Inbox) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let ready: u64 = 0
+    while ready < b.slots.len() && b.slots[ready].full {
+        for p in b.slots[ready].parts { out.push(p) }
+        ready += 1
+    }
+    for _i in 0..ready { let _ = try b.slots.remove(0) }
+    b.base += ready
+    out
+}
+
+/// The other side picks file names, so make them safe to create and honest to look at.
+pub fn safe_name(name: str) -> str {
+    let out: str = ""
+    for c in name.chars() {
+        // Direction overrides can make "gpj.exe" read as "exe.jpg".
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f { continue }
+        let bad = c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        if bad { out.push("_") } else { std.text.push_char(mut out, c) }
+    }
+    let clean: str = out.trim().clone()
+    while clean.ends_with(".") || clean.ends_with(" ") { clean = clean[0..clean.len() - 1].clone() }
+    if clean.is_empty() { return "file" }
+    if clean.len() <= MAX_NAME { return clean }
+    let (stem, ext) = split_name(clean)
+    if ext.len() > 20 { return clean[0..clean.floor_char_boundary(MAX_NAME)].clone() }
+    "${stem[0..stem.floor_char_boundary(MAX_NAME - ext.len())]}$ext"
+}
+
+/// `("photo", ".jpg")`. A leading dot belongs to the name.
+priv fn split_name(name: str) -> (str, str) {
+    let dot: u64 = 0
+    for i in 1..name.len() { if name.byte(i) == '.' { dot = i } }
+    if dot == 0 { return (name.clone(), "") }
+    (name[0..dot].clone(), name[dot..].clone())
+}
+
+/// The name to try when the first `n` were taken: `photo (1).jpg`.
+pub fn numbered(name: str, n: u64) -> str {
+    if n == 0 { return name.clone() }
+    let (stem, ext) = split_name(name)
+    "$stem ($n)$ext"
+}
+
+pub fn human_size(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let units: [str; 5] = ["kB", "MB", "GB", "TB", "PB"]
+    let u: u64 = 0
+    let scale: u64 = 1000
+    while u < 4 && n / scale >= 1000 {
+        scale *= 1000
+        u += 1
+    }
+    let tenths = n / (scale / 10)
+    "${tenths / 10}.${tenths % 10} ${units[u]}"
+}

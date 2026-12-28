@@ -1,0 +1,11 @@
+/// The browser client, built to wasm32. Its only host access is the generic bridge in
+/// `static/bridge.js`.
+Package {
+    name: "datsend"
+    deps: [Dep { name: "wire", caps: [] }]
+    caps: []
+    ffi: Ffi {
+        symbols: ["js_*", "app_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

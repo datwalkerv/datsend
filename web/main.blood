@@ -1,0 +1,953 @@
+/// The app: one state value, and one function that every browser event goes through.
+namespace datsend
+
+priv const STUN: str = "stun:stun.l.google.com:19302"
+/// Rooms on the server last this long.
+priv const LINK_MS: f64 = 3_600_000.0
+/// How long to look for this device's own addresses before sending what was found.
+priv const GATHER_MS: f64 = 5_000.0
+priv const CONNECT_MS: f64 = 30_000.0
+/// Above this, warn when files must be held in memory.
+priv const MEMORY_WARN: u64 = 500_000_000
+
+/// Tell the sender what is written this often, or its window would fill up.
+priv const ACK_BYTES: u64 = 1024 * 1024
+priv const ACK_PARTS: u64 = 256
+/// Extra lanes being set up at the same time. Safari's engine loses every connection, even the
+/// first, when 15 are set up in one burst.
+priv const LANES_AT_ONCE: u64 = 4
+/// Blocks read from disk ahead of sending.
+priv const READ_AHEAD: u64 = 32
+/// A block this late is sent again on a faster lane, if one is free. One lane that crawls after
+/// losing packets would otherwise hold up all the others.
+priv const LATE_MS: f64 = 1_000.0
+priv const TICK_MS: f64 = 250.0
+
+// Event tags are below 64. Lane and block events add their number times 64. 0 is the bridge's own start event.
+priv const T_START: u32 = 0
+priv const T_PICKED: u32 = 1
+priv const T_DROPPED: u32 = 2
+priv const T_IGNORE: u32 = 3
+priv const T_COPY: u32 = 4
+priv const T_COPIED: u32 = 5
+priv const T_JOIN: u32 = 6
+priv const T_SAVE: u32 = 7
+priv const T_RELOAD: u32 = 8
+priv const T_LEAVE: u32 = 9
+priv const T_ROOM_REPLY: u32 = 10
+priv const T_ROOM_TEXT: u32 = 11
+priv const T_MAIL_OPEN: u32 = 12
+priv const T_LETTER: u32 = 13
+priv const T_POSTED: u32 = 14
+priv const T_DESCRIBED: u32 = 15
+priv const T_LOCAL_SET: u32 = 16
+priv const T_GATHER: u32 = 17
+priv const T_GATHER_LATE: u32 = 18
+priv const T_REMOTE_SET: u32 = 19
+priv const T_ANSWER_SET: u32 = 20
+priv const T_PEER_STATE: u32 = 21
+priv const T_CONNECT_LATE: u32 = 22
+priv const T_CHANNEL: u32 = 23
+priv const T_CHANNEL_OPEN: u32 = 24
+priv const T_CHANNEL_GONE: u32 = 25
+priv const T_MESSAGE: u32 = 26
+priv const T_READ: u32 = 27
+priv const T_FOLDER: u32 = 28
+priv const T_EXISTS: u32 = 29
+priv const T_CREATED: u32 = 30
+priv const T_WRITABLE: u32 = 31
+priv const T_WROTE: u32 = 32
+priv const T_CLOSED: u32 = 33
+priv const T_EXPIRED: u32 = 34
+priv const T_HOME: u32 = 35
+priv const T_TICK: u32 = 36
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Nothing started yet.
+    Idle
+    /// Sender: link is out. Receiver: joined, waiting for the offer.
+    Waiting
+    Connecting
+    /// Connected; the receiver is deciding.
+    Offered
+    Moving
+    Done
+    Failed
+}
+
+priv struct Item {
+    name: str
+    size: u64
+    /// Sender only: the kept `File`.
+    file: u32 = 0
+}
+
+/// One connection to the other side. Lane 0 is set up through the server and carries the
+/// conversation. It sets up the rest, which only carry blocks and may fail.
+priv struct Lane {
+    peer: u32 = 0
+    channel: u32 = 0
+    described: bool = false
+    open: bool = false
+    dead: bool = false
+    /// Sender: file bytes put on this lane, and how many came out the other end.
+    sent: u64 = 0
+    got: u64 = 0
+    /// Receiver: file bytes that came through, and how many were reported.
+    came: u64 = 0
+    told: u64 = 0
+    /// Receiver: the block now arriving, and how much of it is missing.
+    block: u64 = 0
+    missing: u64 = 0
+    repeat: bool = false
+    parts: Vec<(u32, u64)> = []
+}
+
+/// Sender only: a block that isn't confirmed as written yet.
+priv struct Out {
+    block: wire.Block
+    /// Kept bytes, once read and until sent.
+    bytes: u32 = 0
+    /// Where it was sent and when. It has arrived once that lane has got `mark` bytes.
+    lane: Option<u64> = .None
+    sent_at: f64 = 0.0
+    mark: u64 = 0
+    /// Sent a second time already.
+    again: bool = false
+}
+
+/// Receiver only: where bytes go. With no `folder` they collect in a Blob.
+priv struct Sink {
+    folder: u32 = 0
+    /// Kept writable stream, or the growing Blob.
+    out: u32 = 0
+    out_name: str = ""
+    tries: u64 = 0
+    open: bool = false
+    /// A browser file operation is running.
+    busy: bool = false
+    batch: u64 = 0
+    /// Kept chunks not written yet, with their sizes.
+    waiting: Vec<(u32, u64)> = []
+    /// Written but not yet acknowledged.
+    unacked: u64 = 0
+    unacked_parts: u64 = 0
+}
+
+priv struct App {
+    phase: Phase = .Idle
+    sender: bool = true
+    key: [u8; 32] = [0; 32]
+    link: wire.Link
+    token: str = ""
+    mail: u32 = 0
+    mail_ready: bool = false
+    lanes: Vec<Lane> = []
+    items: Vec<Item> = []
+    total: u64 = 0
+    /// Receiver: which file is being written, and how far.
+    at: u64 = 0
+    offset: u64 = 0
+    inbox: wire.Inbox = wire.Inbox { plan: wire.Plan { sizes: [] } }
+    /// Sender: what to read next, and what is on its way.
+    plan: wire.Plan = wire.Plan { sizes: [] }
+    out: Vec<Out> = []
+    /// Bytes safely written on the receiving side.
+    landed: u64 = 0
+    listed: bool = false
+    started_at: f64 = 0.0
+    drawn_at: f64 = 0.0
+    sink: Sink = Sink {}
+}
+
+@export("app_open")
+pub fn app_open() -> u64 {
+    let lanes: Vec<Lane> = []
+    for _i in 0..wire.LANES { lanes.push(Lane {}) }
+    std.hot.box_new<App>(App { link: wire.Link { room: "", secret: [0; 32] }, lanes: move lanes })
+}
+
+@export("app_event")
+pub fn app_event(app: u64, tag: u32, ok: u32, value: u32) needs { Js } {
+    let .Some(s) = std.hot.try_box_take<App>(app) else { return }
+    defer { std.hot.box_put<App>(app, move s) }
+    on_event(mut s, tag, ok == 1, value)
+}
+
+priv fn on_event(mut s: App, event: u32, ok: bool, v: u32) needs { Js } {
+    let tag = event % 64
+    let i = (event / 64).to_u64()
+    match tag {
+        T_START => return start(mut s)
+        T_RELOAD => {
+            let _ = call0(Js.get(WINDOW, "location"), "reload")
+            return
+        }
+        T_HOME => {
+            // Leaving out the `#` part loads a fresh page without the used link.
+            let loc = Js.get(WINDOW, "location")
+            return Js.set(loc, "href", Js.get(loc, "pathname"))
+        }
+        T_LEAVE => return hang_up(s)
+        T_COPIED => return set_text("copy", if ok { "Copied" } else { "Copy failed, select the link" })
+        _ => ()
+    }
+    // Late answers to things already given up on.
+    if s.phase is .Done | .Failed { return }
+    match tag {
+        T_PICKED => choose(mut s, Js.get(Js.get(v, "target"), "files"))
+        T_DROPPED => dropped(mut s, v)
+        T_COPY => {
+            let write = call1(Js.get(Js.get(WINDOW, "navigator"), "clipboard"), "writeText", Js.get(el("link"), "value"))
+            Js.wait(write, T_COPIED)
+        }
+        T_JOIN => join(mut s)
+        T_SAVE => save(mut s)
+        T_ROOM_REPLY => room_reply(mut s, ok, v)
+        T_ROOM_TEXT => room_text(mut s, ok, v)
+        T_MAIL_OPEN => mail_open(mut s)
+        T_LETTER => letter(mut s, text_at(v, "data"))
+        T_POSTED => if !ok || Js.truthy(Js.get(v, "ok")) == 0 { fail_with(mut s, "The connection server didn't answer", "Check your internet connection and try again.") }
+        T_DESCRIBED => described(mut s, i, ok, v)
+        T_LOCAL_SET => if ok { try_describe(mut s, i, false) } else { lane_lost(mut s, i) }
+        T_GATHER => try_describe(mut s, i, false)
+        T_GATHER_LATE => try_describe(mut s, i, true)
+        T_REMOTE_SET => if ok { Js.wait(call0(s.lanes[i].peer, "createAnswer"), on_lane(T_DESCRIBED, i)) } else { lane_lost(mut s, i) }
+        T_ANSWER_SET => if !ok { lane_lost(mut s, i) }
+        T_PEER_STATE => if text_at(s.lanes[i].peer, "connectionState") == "failed" { lane_lost(mut s, i) }
+        T_CONNECT_LATE => match s.phase {
+            .Waiting => fail_with(mut s, "The sender didn't answer", "Check that you have the whole link and that their page is still open, then ask for a new link.")
+            .Connecting => no_route(mut s)
+            _ => ()
+        }
+        T_CHANNEL => use_channel(mut s, i, Js.get(v, "channel"))
+        T_CHANNEL_OPEN => channel_open(mut s, i)
+        T_CHANNEL_GONE => lane_lost(mut s, i)
+        T_MESSAGE => message(mut s, i, Js.get(v, "data"))
+        T_READ => read_done(mut s, i, ok, v)
+        T_FOLDER => folder_picked(mut s, ok, v)
+        T_EXISTS => name_checked(mut s, ok, v)
+        T_CREATED => if ok { Js.wait(call0(v, "createWritable"), T_WRITABLE) } else { cannot_save(mut s, v) }
+        T_WRITABLE => if ok {
+            s.sink.out = Js.keep(v)
+            s.sink.open = true
+            s.sink.busy = false
+            drain(mut s)
+        } else { cannot_save(mut s, v) }
+        T_WROTE => if ok {
+            s.sink.busy = false
+            wrote(mut s)
+            drain(mut s)
+        } else { cannot_save(mut s, v) }
+        T_CLOSED => if ok {
+            s.sink.busy = false
+            file_done(mut s)
+            drain(mut s)
+        } else { cannot_save(mut s, v) }
+        T_TICK => if s.phase is .Moving {
+            retry_late(mut s)
+            after(TICK_MS, T_TICK)
+        }
+        T_EXPIRED => if s.phase is .Waiting && s.sender { fail_with(mut s, "This link has expired", "Links work for one hour. Send the files again to get a new one.") }
+        _ => ()
+    }
+}
+
+// Start, stop and errors
+
+priv fn start(mut s: App) needs { Js } {
+    Js.listen(el("files"), "change", T_PICKED, 0)
+    Js.listen(WINDOW, "dragover", T_IGNORE, 1)
+    Js.listen(WINDOW, "drop", T_DROPPED, 1)
+    Js.listen(el("copy"), "click", T_COPY, 0)
+    Js.listen(el("connect"), "click", T_JOIN, 0)
+    Js.listen(el("save"), "click", T_SAVE, 0)
+    Js.listen(el("again"), "click", T_HOME, 0)
+    Js.listen(WINDOW, "hashchange", T_RELOAD, 0)
+    Js.listen(WINDOW, "pagehide", T_LEAVE, 0)
+    let hash = text_at(Js.get(WINDOW, "location"), "hash")
+    if hash.len() < 2 { return show("pick") }
+    s.sender = false
+    let .Some(link) = wire.Link.parse(hash[1..]) else {
+        return fail_with(mut s, "This link is incomplete", "Ask the sender to copy it again.")
+    }
+    s.key = link.key()
+    s.link = move link
+    show("join")
+}
+
+priv fn hang_up(s: App) needs { Js } {
+    if s.mail != 0 { let _ = call0(s.mail, "close") }
+    for l in s.lanes { if l.peer != 0 { let _ = call0(l.peer, "close") } }
+}
+
+priv fn finish(mut s: App, phase: Phase, title: str, detail: str) needs { Js } {
+    s.phase = phase
+    set_text("done-title", title)
+    set_text("done-text", detail)
+    show("done")
+}
+
+priv fn fail_with(mut s: App, title: str, detail: str) needs { Js } {
+    if s.sink.folder != 0 && s.sink.open {
+        // Drop the half-written file instead of leaving something that looks complete.
+        let _ = call0(s.sink.out, "abort")
+        let _ = call1(s.sink.folder, "removeEntry", Js.text(s.sink.out_name))
+    }
+    hang_up(s)
+    finish(mut s, .Failed, title, detail)
+}
+
+priv fn no_route(mut s: App) needs { Js } {
+    fail_with(mut s, "Couldn't connect directly", "One of the two networks blocks direct connections. Try another network, such as a phone hotspot. datsend never sends files through a server instead.")
+}
+
+priv fn lost(mut s: App) needs { Js } {
+    if s.phase is .Waiting | .Connecting { return no_route(mut s) }
+    fail_with(mut s, "The other side disconnected", if s.sender { "The transfer didn't finish. Send the files again to get a new link." } else { "The transfer didn't finish. Ask the sender for a new link." })
+}
+
+priv fn cannot_save(mut s: App, why: u32) needs { Js } {
+    let _ = call1(Js.get(WINDOW, "console"), "warn", why)
+    fail_with(mut s, "Couldn't save the files", "The folder may be full or read-only. Ask the sender for a new link and pick another folder.")
+}
+
+priv fn bad_peer(mut s: App) needs { Js } {
+    fail_with(mut s, "The transfer broke off", "The other side sent something unexpected. Make sure both of you have reloaded the page, then try again.")
+}
+
+// Sender: choosing files
+
+priv fn dropped(mut s: App, event: u32) needs { Js } {
+    if !(s.phase is .Idle) || !s.sender { return }
+    let data = Js.get(event, "dataTransfer")
+    let entries = Js.get(data, "items")
+    for i in 0..num_at(entries, "length").to_u64() {
+        let entry = call0(Js.get(entries, "$i"), "webkitGetAsEntry")
+        if Js.truthy(entry) == 1 && Js.truthy(Js.get(entry, "isDirectory")) == 1 {
+            return set_text("pick-note", "Folders can't be sent. Compress the folder first, then send that file.")
+        }
+    }
+    choose(mut s, Js.get(data, "files"))
+}
+
+priv fn choose(mut s: App, files: u32) needs { Js } {
+    if !(s.phase is .Idle) || !s.sender { return }
+    let n = num_at(files, "length").to_u64()
+    if n == 0 { return }
+    if n > wire.MAX_FILES { return set_text("pick-note", "That's more than ${wire.MAX_FILES} files. Compress them into one first.") }
+    for i in 0..n {
+        let file = Js.get(files, "$i")
+        let item = Item { name: text_at(file, "name"), size: num_at(file, "size").to_u64(), file: Js.keep(file) }
+        s.total += item.size
+        s.items.push(move item)
+    }
+    s.phase = .Waiting
+    set_text("pick-note", "Making a link…")
+    post("/rooms", .None, T_ROOM_REPLY)
+}
+
+// Signaling
+
+priv fn signal_url() -> str needs { Js } {
+    let host = text_at(Js.get(WINDOW, "location"), "hostname")
+    if host == "localhost" { return "http://localhost:8080" }
+    let meta = call1(Js.get(WINDOW, "document"), "querySelector", Js.text("meta[name=signal]"))
+    text_at(meta, "content")
+}
+
+priv fn post(path: str, body: Option<str>, tag: u32) needs { Js } {
+    let init = new0("Object")
+    Js.set(init, "method", Js.text("POST"))
+    if body is .Some(b) { Js.set(init, "body", Js.text(b)) }
+    Js.arg(Js.text("${signal_url()}$path"))
+    Js.arg(init)
+    Js.wait(Js.call(WINDOW, "fetch"), tag)
+}
+
+priv fn join(mut s: App) needs { Js } {
+    if !(s.phase is .Idle) { return }
+    s.phase = .Waiting
+    Js.set(el("connect"), "disabled", TRUE)
+    set_text("connect", "Connecting…")
+    post("/join/${s.link.room}", .None, T_ROOM_REPLY)
+}
+
+priv fn room_reply(mut s: App, ok: bool, response: u32) needs { Js } {
+    if !ok { return fail_with(mut s, "Couldn't reach the connection server", "Check your internet connection and try again.") }
+    let status = num_at(response, "status").to_u64()
+    match status {
+        200 | 201 => Js.wait(call0(response, "text"), T_ROOM_TEXT)
+        404 => fail_with(mut s, "This link has expired", "Ask the sender for a new one.")
+        409 => fail_with(mut s, "This link was already used", "Each link works for one person. Ask the sender for a new one.")
+        410 => fail_with(mut s, "The sender isn't there", "They need to keep their page open. Ask them for a new link.")
+        429 => fail_with(mut s, "Too many links right now", "Wait a while, then try again.")
+        _ => fail_with(mut s, "The connection server had a problem", "Try again in a minute.")
+    }
+}
+
+priv fn room_text(mut s: App, ok: bool, v: u32) needs { Js } {
+    if !ok { return fail_with(mut s, "Couldn't reach the connection server", "Check your internet connection and try again.") }
+    let text = text_of(v)
+    if s.sender {
+        let parts = text.split(" ")
+        if parts.len() != 2 { return fail_with(mut s, "The connection server had a problem", "Try again in a minute.") }
+        let secret: [u8; 32] = [0; 32]
+        let random = random_bytes(32)
+        for i in 0..32 { secret[i] = random[i] }
+        s.link = wire.Link { room: parts[0].clone(), secret }
+        s.key = s.link.key()
+        s.token = parts[1].clone()
+    } else {
+        s.token = move text
+    }
+    let mail = new1("EventSource", Js.text("${signal_url()}/mail/${s.link.room}/${s.token}"))
+    Js.listen(mail, "open", T_MAIL_OPEN, 0)
+    Js.listen(mail, "message", T_LETTER, 0)
+    s.mail = Js.keep(mail)
+}
+
+/// Runs again after a dropped stream reconnects, so only the first time counts.
+priv fn mail_open(mut s: App) needs { Js } {
+    if s.mail_ready { return }
+    s.mail_ready = true
+    if !s.sender {
+        send_letter(mut s, .Ready, "")
+        after(CONNECT_MS, T_CONNECT_LATE)
+        return
+    }
+    let loc = Js.get(WINDOW, "location")
+    Js.set(el("link"), "value", Js.text("${text_at(loc, "origin")}${text_at(loc, "pathname")}#${s.link.to_text()}"))
+    for item in s.items { let _ = add_row("share-list", item.name, wire.human_size(item.size)) }
+    after(LINK_MS, T_EXPIRED)
+    show("share")
+}
+
+priv fn send_letter(mut s: App, kind: wire.Kind, plain: str) needs { Js } {
+    let nonce: [u8; 12] = [0; 12]
+    let random = random_bytes(12)
+    for i in 0..12 { nonce[i] = random[i] }
+    let sealed = wire.seal(s.key, kind, nonce, plain) catch { _ => return bad_peer(mut s) }
+    post("/mail/${s.link.room}/${s.token}", .Some(sealed), T_POSTED)
+}
+
+priv fn letter(mut s: App, sealed: str) needs { Js } {
+    // Anything that doesn't open with the link's secret isn't from the other side: ignore it.
+    if s.sender && s.phase is .Waiting && wire.unseal(s.key, .Ready, sealed) is .Some(_) {
+        s.phase = .Connecting
+        set_text("share-status", "Connecting…")
+        after(CONNECT_MS, T_CONNECT_LATE)
+        return open_lane(mut s, 0)
+    }
+    if s.sender && s.phase is .Connecting && wire.unseal(s.key, .Answer, sealed) is .Some(sdp) {
+        Js.wait(call1(s.lanes[0].peer, "setRemoteDescription", description("answer", sdp)), T_ANSWER_SET)
+        return
+    }
+    if !s.sender && s.phase is .Waiting && wire.unseal(s.key, .Offer, sealed) is .Some(sdp) {
+        s.phase = .Connecting
+        answer_lane(mut s, 0, sdp)
+    }
+}
+
+// WebRTC
+
+priv fn description(kind: str, sdp: str) -> u32 needs { Js } {
+    let d = new0("Object")
+    Js.set(d, "type", Js.text(kind))
+    Js.set(d, "sdp", Js.text(sdp))
+    d
+}
+
+priv fn on_lane(tag: u32, i: u64) -> u32 { tag + i.to_u32() * 64 }
+
+priv fn open_peer(mut s: App, i: u64) needs { Js } {
+    let server = new0("Object")
+    Js.set(server, "urls", Js.text(STUN))
+    let servers = new0("Array")
+    let _ = call1(servers, "push", server)
+    let config = new0("Object")
+    Js.set(config, "iceServers", servers)
+    let peer = Js.keep(new1("RTCPeerConnection", config))
+    s.lanes[i].peer = peer
+    Js.listen(peer, "icegatheringstatechange", on_lane(T_GATHER, i), 0)
+    Js.listen(peer, "connectionstatechange", on_lane(T_PEER_STATE, i), 0)
+}
+
+/// Sender side of a new connection.
+priv fn open_lane(mut s: App, i: u64) needs { Js } {
+    open_peer(mut s, i)
+    if s.lanes[i].peer == 0 { return lane_lost(mut s, i) }
+    use_channel(mut s, i, call1(s.lanes[i].peer, "createDataChannel", Js.text("files")))
+    Js.wait(call0(s.lanes[i].peer, "createOffer"), on_lane(T_DESCRIBED, i))
+}
+
+/// Receiver side of a new connection.
+priv fn answer_lane(mut s: App, i: u64, sdp: str) needs { Js } {
+    open_peer(mut s, i)
+    if s.lanes[i].peer == 0 { return lane_lost(mut s, i) }
+    Js.listen(s.lanes[i].peer, "datachannel", on_lane(T_CHANNEL, i), 0)
+    Js.wait(call1(s.lanes[i].peer, "setRemoteDescription", description("offer", sdp)), on_lane(T_REMOTE_SET, i))
+}
+
+priv fn described(mut s: App, i: u64, ok: bool, d: u32) needs { Js } {
+    if !ok { return lane_lost(mut s, i) }
+    Js.wait(call1(s.lanes[i].peer, "setLocalDescription", d), on_lane(T_LOCAL_SET, i))
+    after(GATHER_MS, on_lane(T_GATHER_LATE, i))
+}
+
+/// Sends this side's description once, with every address it found in time.
+priv fn try_describe(mut s: App, i: u64, late: bool) needs { Js } {
+    let peer = s.lanes[i].peer
+    if s.lanes[i].described || s.lanes[i].dead || peer == 0 { return }
+    if !late && text_at(peer, "iceGatheringState") != "complete" { return }
+    let local = Js.get(peer, "localDescription")
+    if Js.truthy(local) == 0 { return }
+    s.lanes[i].described = true
+    let sdp = text_at(local, "sdp")
+    if i == 0 {
+        send_letter(mut s, if s.sender { .Offer } else { .Answer }, sdp)
+    } else if s.sender {
+        say(s, .Offer { lane: i, sdp })
+    } else {
+        say(s, .Answer { lane: i, sdp })
+    }
+}
+
+priv fn use_channel(mut s: App, i: u64, channel: u32) needs { Js } {
+    if s.lanes[i].channel != 0 { return }
+    s.lanes[i].channel = Js.keep(channel)
+    Js.set(channel, "binaryType", Js.text("arraybuffer"))
+    Js.listen(channel, "open", on_lane(T_CHANNEL_OPEN, i), 0)
+    Js.listen(channel, "close", on_lane(T_CHANNEL_GONE, i), 0)
+    Js.listen(channel, "message", on_lane(T_MESSAGE, i), 0)
+}
+
+priv fn say_on(s: App, i: u64, c: wire.Control) needs { Js } {
+    let _ = call1(s.lanes[i].channel, "send", Js.text(c.to_text()))
+}
+
+priv fn say(s: App, c: wire.Control) needs { Js } { say_on(s, 0, c) }
+
+priv fn channel_open(mut s: App, i: u64) needs { Js } {
+    if s.lanes[i].dead { return }
+    s.lanes[i].open = true
+    if i > 0 {
+        open_next(mut s, i)
+        return pump(mut s)
+    }
+    if !(s.phase is .Connecting) { return }
+    s.phase = .Offered
+    // Signaling is over.
+    let _ = call0(s.mail, "close")
+    if !s.sender { return }
+    for item in s.items { say(s, .File { size: item.size, name: item.name.clone() }) }
+    say(s, .Listed)
+    set_text("share-status", "Connected. Waiting for them to save the files.")
+    // Ready by the time they press Save.
+    for n in 1..=LANES_AT_ONCE { open_lane(mut s, n) }
+}
+
+priv fn open_next(mut s: App, i: u64) needs { Js } {
+    let n = i + LANES_AT_ONCE
+    if s.sender && n < wire.LANES && s.lanes[n].peer == 0 { open_lane(mut s, n) }
+}
+
+/// Without the first lane there is no transfer. Any other is only speed: send its blocks again.
+priv fn lane_lost(mut s: App, i: u64) needs { Js } {
+    if i == 0 { return lost(mut s) }
+    if s.lanes[i].dead { return }
+    s.lanes[i].dead = true
+    s.lanes[i].open = false
+    if s.lanes[i].peer != 0 { let _ = call0(s.lanes[i].peer, "close") }
+    let parts = std.mem.take(mut s.lanes[i].parts)
+    for p in parts { Js.release(p.0) }
+    s.lanes[i].missing = 0
+    for k in 0..s.out.len() {
+        if s.out[k].lane == .Some(i) {
+            s.out[k].lane = .None
+            read(s, s.out[k].block)
+        }
+    }
+    open_next(mut s, i)
+    pump(mut s)
+}
+
+priv fn sizes_of(s: App) -> Vec<u64> {
+    let sizes: Vec<u64> = []
+    for item in s.items { sizes.push(item.size) }
+    sizes
+}
+
+priv fn message(mut s: App, i: u64, data: u32) needs { Js } {
+    if s.lanes[i].dead { return }
+    let size = Js.get(data, "byteLength")
+    if size != UNDEFINED { return chunk(mut s, i, data, Js.to_num(size).to_u64()) }
+    let .Some(c) = wire.Control.parse(text_of(data)) else { return bad_peer(mut s) }
+    match c {
+        .Block { n, size } => return announced(mut s, i, n, size)
+        .Got(n) => {
+            if !s.sender || n < s.lanes[i].got || n > s.lanes[i].sent { return bad_peer(mut s) }
+            s.lanes[i].got = n
+            return pump(mut s)
+        }
+        _ => ()
+    }
+    if i != 0 { return bad_peer(mut s) }
+    match c {
+        .File { size, name } => {
+            if s.sender || s.listed || s.items.len() >= wire.MAX_FILES { return bad_peer(mut s) }
+            let total = s.total.checked_add(size) catch { _ => return bad_peer(mut s) }
+            s.total = total
+            s.items.push(Item { name: name.clone(), size })
+        }
+        .Listed => {
+            if s.sender || s.listed || s.items.is_empty() { return bad_peer(mut s) }
+            s.listed = true
+            offer(mut s)
+        }
+        .Offer { lane, sdp } => {
+            if s.sender || lane == 0 || lane >= wire.LANES || s.lanes[lane].peer != 0 { return bad_peer(mut s) }
+            answer_lane(mut s, lane, sdp)
+        }
+        .Answer { lane, sdp } => {
+            if !s.sender || lane == 0 || lane >= wire.LANES { return bad_peer(mut s) }
+            if s.lanes[lane].dead { return }
+            Js.wait(call1(s.lanes[lane].peer, "setRemoteDescription", description("answer", sdp)), on_lane(T_ANSWER_SET, lane))
+        }
+        .Start => {
+            if !s.sender || !(s.phase is .Offered) { return bad_peer(mut s) }
+            s.plan = wire.Plan { sizes: sizes_of(s) }
+            moving(mut s)
+            pump(mut s)
+            after(TICK_MS, T_TICK)
+        }
+        .Ack(n) => {
+            if !s.sender || n < s.landed || n > s.plan.end { return bad_peer(mut s) }
+            s.landed = n
+            while !s.out.is_empty() && s.out[0].block.end <= n {
+                if s.out[0].bytes != 0 { Js.release(s.out[0].bytes) }
+                let _ = try s.out.remove(0)
+            }
+            progress(mut s)
+            pump(mut s)
+        }
+        .Finished => {
+            if !s.sender || s.landed != s.total { return bad_peer(mut s) }
+            finish(mut s, .Done, "Sent", "Arrived safely: ${summary(s)}.")
+        }
+        _ => ()
+    }
+}
+
+// Sender: moving bytes
+
+priv fn read(s: App, b: wire.Block) needs { Js } {
+    Js.arg(Js.num(b.offset.to_f64()))
+    Js.arg(Js.num((b.offset + b.size).to_f64()))
+    let part = Js.call(s.items[b.file].file, "slice")
+    Js.wait(call0(part, "arrayBuffer"), on_lane(T_READ, b.n % wire.MAX_BLOCKS))
+}
+
+/// Keeps blocks coming from disk, and gives each ready one to the emptiest lane.
+priv fn pump(mut s: App) needs { Js } {
+    if !s.sender || !(s.phase is .Moving) { return }
+    let unsent: u64 = 0
+    for o in s.out { if o.lane is .None { unsent += 1 } }
+    while unsent < READ_AHEAD && s.out.len() < wire.MAX_BLOCKS && s.plan.end + wire.BLOCK - s.landed <= wire.MAX_IN_FLIGHT {
+        let .Some(block) = s.plan.next() else { break }
+        s.out.push(Out { block })
+        read(s, block)
+        unsent += 1
+    }
+    for k in 0..s.out.len() {
+        if s.out[k].bytes == 0 { continue }
+        let size = s.out[k].block.size
+        let best: Option<u64> = .None
+        let least = wire.LANE_WINDOW - size + 1
+        for i in 0..s.lanes.len() {
+            let busy = s.lanes[i].sent - s.lanes[i].got
+            if s.lanes[i].open && busy < least {
+                best = .Some(i)
+                least = busy
+            }
+        }
+        let .Some(i) = best else { return }
+        if !send_block(mut s, k, i) { return lane_lost(mut s, i) }
+    }
+}
+
+priv fn retry_late(mut s: App) needs { Js } {
+    let spare = false
+    for l in s.lanes { if l.open && l.sent - l.got <= wire.LANE_WINDOW / 2 { spare = true } }
+    if !spare { return }
+    for o in s.out { if o.lane is .None { return } }
+    let now = now_ms()
+    let taken: u64 = 0
+    for k in 0..s.out.len() {
+        let .Some(i) = s.out[k].lane else { continue }
+        if s.out[k].again || s.lanes[i].got >= s.out[k].mark || now - s.out[k].sent_at < LATE_MS { continue }
+        s.out[k].again = true
+        s.out[k].lane = .None
+        read(s, s.out[k].block)
+        taken += 1
+        if taken == 8 { return }
+    }
+}
+
+priv fn send_block(mut s: App, k: u64, i: u64) -> bool needs { Js } {
+    let block = s.out[k].block
+    let bytes = s.out[k].bytes
+    s.out[k].bytes = 0
+    s.out[k].lane = .Some(i)
+    defer { Js.release(bytes) }
+    say_on(s, i, .Block { n: block.n, size: block.size })
+    let from: u64 = 0
+    while from < block.size {
+        if Js.threw() == 1 { return false }
+        let len = std.num.min(wire.PIECE, block.size - from)
+        Js.arg(bytes)
+        Js.arg(Js.num(from.to_f64()))
+        Js.arg(Js.num(len.to_f64()))
+        let _ = call1(s.lanes[i].channel, "send", Js.construct(WINDOW, "Uint8Array"))
+        from += len
+    }
+    s.lanes[i].sent += block.size
+    s.out[k].mark = s.lanes[i].sent
+    s.out[k].sent_at = now_ms()
+    Js.threw() == 0
+}
+
+priv fn read_done(mut s: App, slot: u64, ok: bool, buffer: u32) needs { Js } {
+    for k in 0..s.out.len() {
+        let block = s.out[k].block
+        if block.n % wire.MAX_BLOCKS != slot || s.out[k].bytes != 0 || !(s.out[k].lane is .None) { continue }
+        if !ok || num_at(buffer, "byteLength").to_u64() != block.size {
+            return fail_with(mut s, "Couldn't read a file", "\"${s.items[block.file].name}\" was changed, moved or is a folder. Send the files again.")
+        }
+        s.out[k].bytes = Js.keep(buffer)
+        return pump(mut s)
+    }
+}
+
+// Receiver
+
+priv fn can_pick_folder() -> bool needs { Js } { Js.truthy(Js.get(WINDOW, "showDirectoryPicker")) == 1 }
+
+priv fn offer(mut s: App) needs { Js } {
+    for item in s.items { let _ = add_row("offer-list", item.name, wire.human_size(item.size)) }
+    set_text("offer-total", summary(s))
+    if !can_pick_folder() && s.total > MEMORY_WARN {
+        set_text("offer-note", "This browser has to hold the files in memory until they finish, which may fail at this size. Chrome or Edge on a computer can save straight to disk.")
+    }
+    show("offer")
+}
+
+priv fn save(mut s: App) needs { Js } {
+    if !(s.phase is .Offered) || !s.listed { return }
+    if !can_pick_folder() { return begin(mut s) }
+    let options = new0("Object")
+    Js.set(options, "mode", Js.text("readwrite"))
+    Js.wait(call1(WINDOW, "showDirectoryPicker", options), T_FOLDER)
+}
+
+priv fn folder_picked(mut s: App, ok: bool, v: u32) needs { Js } {
+    if !(s.phase is .Offered) { return }
+    if ok {
+        s.sink.folder = Js.keep(v)
+        begin(mut s)
+    } else if text_at(v, "name") != "AbortError" {
+        set_text("offer-note", "That folder can't be used. Pick another one.")
+    }
+}
+
+priv fn begin(mut s: App) needs { Js } {
+    s.inbox = wire.Inbox { plan: wire.Plan { sizes: sizes_of(s) } }
+    moving(mut s)
+    say(s, .Start)
+    drain(mut s)
+}
+
+priv fn announced(mut s: App, i: u64, n: u64, size: u64) needs { Js } {
+    if s.sender || !(s.phase is .Moving) || s.lanes[i].missing > 0 { return bad_peer(mut s) }
+    match s.inbox.judge(n, size, s.landed) {
+        .Refused => return bad_peer(mut s)
+        .Repeat => s.lanes[i].repeat = true
+        .Wanted => s.lanes[i].repeat = false
+    }
+    s.lanes[i].block = n
+    s.lanes[i].missing = size
+}
+
+priv fn chunk(mut s: App, i: u64, data: u32, size: u64) needs { Js } {
+    if s.sender || !(s.phase is .Moving) || size == 0 || size > s.lanes[i].missing { return bad_peer(mut s) }
+    s.lanes[i].missing -= size
+    s.lanes[i].came += size
+    if !s.lanes[i].repeat { s.lanes[i].parts.push((Js.keep(data), size)) }
+    if s.lanes[i].came - s.lanes[i].told >= wire.LANE_REPORT {
+        s.lanes[i].told = s.lanes[i].came
+        say_on(s, i, .Got(s.lanes[i].came))
+    }
+    if s.lanes[i].missing > 0 || s.lanes[i].repeat { return }
+    let parts = std.mem.take(mut s.lanes[i].parts)
+    if !s.inbox.fill(s.lanes[i].block, parts) {
+        for p in parts { Js.release(p.0) }
+        return
+    }
+    for p in s.inbox.take() { s.sink.waiting.push(p) }
+    drain(mut s)
+}
+
+/// Moves the receiving side forward as far as it can go without waiting for the browser.
+priv fn drain(mut s: App) needs { Js } {
+    while s.phase is .Moving && !s.sink.busy {
+        if s.at == s.items.len() {
+            if !s.sink.waiting.is_empty() { return bad_peer(mut s) }
+            say(s, .Finished)
+            let detail = if s.sink.folder != 0 { "Saved to the folder you picked: ${summary(s)}." } else { "If a download didn't start, use the links below." }
+            return finish(mut s, .Done, "Received", detail)
+        }
+        if !s.sink.open {
+            open_file(mut s)
+        } else if s.offset == s.items[s.at].size {
+            if s.sink.folder != 0 {
+                s.sink.busy = true
+                Js.wait(call0(s.sink.out, "close"), T_CLOSED)
+            } else {
+                hand_over(mut s)
+                file_done(mut s)
+            }
+        } else if s.sink.waiting.is_empty() {
+            return
+        } else {
+            write_waiting(mut s)
+        }
+    }
+}
+
+priv fn open_file(mut s: App) needs { Js } {
+    if s.sink.folder == 0 {
+        s.sink.out = Js.keep(new0("Blob"))
+        s.sink.open = true
+        return
+    }
+    s.sink.busy = true
+    s.sink.out_name = wire.numbered(s.items[s.at].name, s.sink.tries)
+    // Asking without `create` tells whether the name is taken.
+    Js.wait(call1(s.sink.folder, "getFileHandle", Js.text(s.sink.out_name)), T_EXISTS)
+}
+
+priv fn name_checked(mut s: App, ok: bool, v: u32) needs { Js } {
+    let why: str = if ok { "" } else { text_at(v, "name") }
+    if ok || why == "TypeMismatchError" {
+        s.sink.tries += 1
+        if s.sink.tries > 999 { return cannot_save(mut s, v) }
+        return open_file(mut s)
+    }
+    if why != "NotFoundError" { return cannot_save(mut s, v) }
+    let options = new0("Object")
+    Js.set(options, "create", TRUE)
+    Js.arg(Js.text(s.sink.out_name))
+    Js.arg(options)
+    Js.wait(Js.call(s.sink.folder, "getFileHandle"), T_CREATED)
+}
+
+/// Writes every waiting chunk of the current file at once.
+priv fn write_waiting(mut s: App) needs { Js } {
+    let room = s.items[s.at].size - s.offset
+    let parts = new0("Array")
+    if s.sink.folder == 0 { let _ = call1(parts, "push", s.sink.out) }
+    let n: u64 = 0
+    let used: u64 = 0
+    for c in s.sink.waiting {
+        if n == room { break }
+        // Chunks never cross from one file into the next.
+        if c.1 > room - n { break }
+        let _ = call1(parts, "push", c.0)
+        Js.release(c.0)
+        n += c.1
+        used += 1
+    }
+    if used == 0 { return bad_peer(mut s) }
+    s.sink.waiting = Vec.slice(s.sink.waiting, used, s.sink.waiting.len())
+    s.sink.unacked_parts += used
+    s.sink.batch = n
+    let blob = new1("Blob", parts)
+    if s.sink.folder != 0 {
+        s.sink.busy = true
+        Js.wait(call1(s.sink.out, "write", blob), T_WROTE)
+    } else {
+        Js.release(s.sink.out)
+        s.sink.out = Js.keep(blob)
+        wrote(mut s)
+    }
+}
+
+priv fn wrote(mut s: App) needs { Js } {
+    s.offset += s.sink.batch
+    s.landed += s.sink.batch
+    s.sink.unacked += s.sink.batch
+    if s.sink.unacked >= ACK_BYTES || s.sink.unacked_parts >= ACK_PARTS || s.landed == s.total {
+        s.sink.unacked = 0
+        s.sink.unacked_parts = 0
+        say(s, .Ack(s.landed))
+    }
+    progress(mut s)
+}
+
+priv fn file_done(mut s: App) needs { Js } {
+    Js.release(s.sink.out)
+    s.sink.open = false
+    s.sink.tries = 0
+    s.at += 1
+    s.offset = 0
+}
+
+/// Without a folder, a finished file becomes a download, and a link in case the browser blocks it.
+priv fn hand_over(mut s: App) needs { Js } {
+    // A neutral type keeps the browser from opening a received page as part of this site.
+    let options = new0("Object")
+    Js.set(options, "type", Js.text("application/octet-stream"))
+    let parts = new0("Array")
+    let _ = call1(parts, "push", s.sink.out)
+    Js.arg(parts)
+    Js.arg(options)
+    let blob = Js.construct(WINDOW, "Blob")
+    let li = add_row("done-list", "", wire.human_size(s.items[s.at].size))
+    let a = call1(Js.get(WINDOW, "document"), "createElement", Js.text("a"))
+    Js.set(a, "href", call1(Js.get(WINDOW, "URL"), "createObjectURL", blob))
+    Js.set(a, "download", Js.text(s.items[s.at].name))
+    Js.set(a, "textContent", Js.text(s.items[s.at].name))
+    let _ = call1(Js.get(li, "firstChild"), "append", a)
+    let _ = call0(a, "click")
+}
+
+// Progress
+
+priv fn summary(s: App) -> str {
+    let n = s.items.len()
+    if n == 1 { wire.human_size(s.total) } else { "$n files, ${wire.human_size(s.total)}" }
+}
+
+priv fn now_ms() -> f64 needs { Js } { Js.to_num(call0(Js.get(WINDOW, "performance"), "now")) }
+
+priv fn moving(mut s: App) needs { Js } {
+    s.phase = .Moving
+    s.started_at = now_ms()
+    set_text("moving-title", if s.sender { "Sending" } else { "Receiving" })
+    set_text("end-a", if s.sender { "You" } else { "Them" })
+    set_text("end-b", if s.sender { "Them" } else { "You" })
+    progress(mut s)
+    show("moving")
+}
+
+priv fn progress(mut s: App) needs { Js } {
+    let now = now_ms()
+    if now - s.drawn_at < 100.0 && s.landed < s.total { return }
+    s.drawn_at = now
+    let part = if s.total == 0 { 0.0 } else { s.landed.to_f64() / s.total.to_f64() }
+    Js.set(el("bar"), "value", Js.num(part))
+    let ms = now - s.started_at
+    let rate = if ms > 500.0 { ", ${wire.human_size((s.landed.to_f64() * 1000.0 / ms).to_u64())}/s" } else { "" }
+    set_text("moving-text", "${wire.human_size(s.landed)} of ${wire.human_size(s.total)}$rate")
+}

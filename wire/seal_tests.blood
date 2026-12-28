@@ -1,0 +1,54 @@
+namespace wire
+
+priv fn link() -> Link { Link { room: "00112233445566778899aabbccddeeff", secret: [9; 32] } }
+
+test "cipher matches RFC 8439 section 2.8.2" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = 0x80 + i.to_u8() }
+    let nonce: [u8; 12] = [7, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    let aad: [u8; 12] = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7]
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad, "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.", mut out)?
+    let hex = std.enc.hex_str(out)
+    assert hex.starts_with("d31a8d34648e60db7b86afbc53ef7ec2")
+    assert hex.ends_with("1ae10b594f09e26a7e902ecbd0600691")
+}
+
+test "key derivation matches RFC 5869 case 1" {
+    let ikm: [u8; 22] = [0x0b; 22]
+    let salt: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let info: [u8; 10] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9]
+    let okm: [u8; 42] = [0; 42]
+    std.crypto.hkdf_sha256_expand_into(std.crypto.hkdf_sha256_extract(salt, ikm), info, mut okm)?
+    assert std.enc.hex_str(okm) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+}
+
+test "a sealed message opens only unchanged, as its own kind, in its own room" {
+    let key = link().key()
+    let sealed = seal(key, .Offer, [1; 12], "v=0 sdp")?
+    assert unseal(key, .Offer, sealed) == .Some("v=0 sdp")
+    assert unseal(key, .Answer, sealed) is .None
+    let elsewhere = Link { room: "ff112233445566778899aabbccddeeff", ..link() }
+    assert unseal(elsewhere.key(), .Offer, sealed) is .None
+    let other_secret = Link { room: link().room, secret: [8; 32] }
+    assert unseal(other_secret.key(), .Offer, sealed) is .None
+    for at in [0u64, 24, sealed.len() - 1] {
+        let bytes = std.bytes.of_str(sealed)
+        bytes[at] = if bytes[at] == '0' { '1' } else { '0' }
+        assert unseal(key, .Offer, std.text.from_utf8_lossy(bytes)) is .None
+    }
+    assert unseal(key, .Offer, "") is .None
+    assert unseal(key, .Offer, "zz") is .None
+    assert unseal(key, .Offer, sealed[0..40]) is .None
+}
+
+test "links survive a round trip and damaged ones are refused" {
+    let text = link().to_text()
+    assert Link.parse(text) == .Some(link())
+    assert Link.parse("") is .None
+    assert Link.parse(text[0..96]) is .None
+    assert Link.parse("${text}0") is .None
+    assert Link.parse(text.replace(".", "-")) is .None
+    assert Link.parse(text.replace("09", "zz")) is .None
+    assert Link.parse("ééééééééééééééééééééééééééééééééééééééééééééééééa") is .None
+}

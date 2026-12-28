@@ -1,0 +1,58 @@
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#eef2f3, #12181b);
+  --ink: light-dark(#17252b, #e3eaec);
+  --quiet: light-dark(#51646c, #9bacb3);
+  --rule: light-dark(#c3ced2, #35434a);
+  --mark: light-dark(#a8325e, #ef86ab);
+  --on-mark: light-dark(#ffffff, #2a0b17);
+  font: 1.0625rem/1.5 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; background: var(--paper); color: var(--ink); }
+header, main { max-width: 38rem; margin: 0 auto; padding: 0 1.25rem; }
+header { padding-top: 1.5rem; font-weight: 700; color: var(--mark); }
+main { padding-top: clamp(2.5rem, 14vh, 8rem); padding-bottom: 4rem; }
+h1 { margin: 0 0 .5rem; font-size: clamp(1.75rem, 6vw, 2.5rem); line-height: 1.15; letter-spacing: -.02em; text-wrap: balance; }
+h1:focus { outline: none; }
+p { margin: 0 0 1.5rem; max-width: 34rem; }
+.note { color: var(--quiet); min-height: 1.5em; margin: 1rem 0; font-variant-numeric: tabular-nums; }
+#crashed { display: none; color: var(--mark); font-weight: 600; }
+[data-crashed] #crashed { display: block; }
+
+button {
+  font: inherit; font-weight: 600; min-height: 2.75rem; padding: .5rem 1.25rem;
+  border: 0; border-radius: .5rem; background: var(--mark); color: var(--on-mark); cursor: pointer;
+}
+button:hover { filter: brightness(1.1); }
+button:disabled { opacity: .6; cursor: default; }
+:focus-visible, .drop:focus-within { outline: 3px solid var(--mark); outline-offset: 3px; }
+
+.drop {
+  display: grid; place-content: center; justify-items: center; min-height: 13rem; padding: 1rem;
+  border: 2px dashed var(--rule); border-radius: .75rem; cursor: pointer; text-align: center;
+}
+.drop:hover { border-color: var(--mark); }
+.drop input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.drop strong { font-size: 1.25rem; color: var(--mark); }
+.drop span { color: var(--quiet); }
+
+.link { display: flex; gap: .5rem; flex-wrap: wrap; }
+.link input {
+  flex: 1 1 14rem; min-width: 0; font: .9375rem ui-monospace, monospace; padding: .5rem .75rem;
+  border: 1px solid var(--rule); border-radius: .5rem; background: transparent; color: inherit;
+}
+
+.files { list-style: none; margin: 0 0 1.5rem; padding: 0; max-height: 40vh; overflow-y: auto; }
+.files li { display: flex; justify-content: space-between; gap: 1rem; padding: .5rem 0; border-bottom: 1px solid var(--rule); }
+.files bdi { min-width: 0; overflow-wrap: anywhere; }
+.files span { color: var(--quiet); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.files a { color: var(--mark); }
+
+/* The two ends and the line between them: the whole product in one picture. */
+.wire { display: flex; align-items: center; gap: .75rem; font-weight: 600; margin-top: 2rem; }
+.wire progress { flex: 1; min-width: 0; height: .5rem; appearance: none; border: 0; border-radius: 1rem; overflow: hidden; background: var(--rule); }
+.wire progress::-webkit-progress-bar { background: var(--rule); }
+.wire progress::-webkit-progress-value { background: var(--mark); }
+.wire progress::-moz-progress-bar { background: var(--mark); }

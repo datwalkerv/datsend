@@ -1,0 +1,58 @@
+namespace signal
+
+priv fn board() -> Board { Board.new(std.crypto.SipKey.from_bytes([7; 16])) }
+
+priv fn refused(r: Result<(), Refused>, why: Refused) -> bool { r is .Err(e) && e == why }
+
+test "only the first receiver gets in, and only while the sender is there" {
+    let b = board()
+    b.open_room("r", "s-token", "ip", 0)?
+    assert refused(try b.join("r", "early", false, 1), .SenderGone)
+    b.join("r", "r-token", true, 1)?
+    assert refused(try b.join("r", "second", true, 2), .AlreadyJoined)
+    assert refused(try b.join("nope", "x", true, 2), .NotFound)
+    assert b.role("r", "s-token", 2)? == .Sender
+    assert b.role("r", "r-token", 2)? == .Receiver
+}
+
+test "wrong and empty tokens are refused" {
+    let b = board()
+    b.open_room("r", "s-token", "ip", 0)?
+    assert (try b.role("r", "bad", 1)) is .Err(_)
+    // Before anyone joins, the receiver token is empty and must not match an empty one.
+    assert (try b.role("r", "", 1)) is .Err(_)
+}
+
+test "letters reach only the other side and replay from a given number" {
+    let b = board()
+    b.open_room("r", "s", "ip", 0)?
+    b.join("r", "t", true, 0)?
+    assert b.post("r", .Receiver, "ready", 1)? == 1
+    assert b.post("r", .Sender, "offer", 1)? == 2
+    assert b.post("r", .Receiver, "answer", 1)? == 3
+    let all = b.letters_after("r", .Sender, 0, 1)?
+    assert all.len() == 2 && all[0].1 == "ready" && all[1].0 == 3
+    let rest = b.letters_after("r", .Sender, 1, 1)?
+    assert rest.len() == 1 && rest[0].1 == "answer"
+    assert b.letters_after("r", .Sender, std.u64.MAX, 1)?.len() == 0
+}
+
+test "letters are bounded" {
+    let b = board()
+    b.open_room("r", "s", "ip", 0)?
+    assert (try b.post("r", .Sender, "", 1)) is .Err(_)
+    assert (try b.post("r", .Sender, "two\nlines", 1)) is .Err(_)
+    assert (try b.post("r", .Sender, Vec.filled<u8>(MAX_LETTER_BYTES + 1, 'a'), 1)) is .Err(_)
+    let _ = b.post("r", .Sender, Vec.filled<u8>(MAX_LETTER_BYTES, 'a'), 1)?
+    for _i in 1..MAX_LETTERS { let _ = b.post("r", .Sender, "x", 1)? }
+    assert (try b.post("r", .Sender, "x", 1)) is .Err(_)
+}
+
+test "rooms expire and are capped per address" {
+    let b = board()
+    for i in 0..MAX_ROOMS_PER_IP { b.open_room("r$i", "s", "ip", 0)? }
+    assert refused(try b.open_room("extra", "s", "ip", 1), .TooMany)
+    b.open_room("other", "s", "ip2", 1)?
+    assert refused(try b.join("r0", "t", true, ROOM_TTL_MS), .NotFound)
+    b.open_room("later", "s", "ip", ROOM_TTL_MS)?
+}
